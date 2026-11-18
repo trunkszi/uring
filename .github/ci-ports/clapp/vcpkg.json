@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Microsoft/vcpkg/master/scripts/vcpkg.schema.json",
+  "name": "clapp",
+  "version": "0.1.0",
+  "port-version": 1,
+  "description": [
+    "clapp — header-only C++26 command-line argument parser.",
+    "Command structure, help text, usage lines, validation and value conversion are derived at compile time from C++26 static reflection and annotations. Exceptions are disabled; fallible operations return std::expected.",
+    "Requires a toolchain with P2996 static reflection, P3394 annotations and P1306 expansion statements: GCC 16+ with -freflection, or a clang-p2996 build with -freflection-latest paired with libc++. clang paired with libstdc++ does not work — libstdc++'s reflection header is gated on a feature macro clang-p2996 never defines, and forcing it open hits a consteval override libstdc++ only compiles under GCC."
+  ],
+  "homepage": "https://github.com/trunkszi/clapp",
+  "license": "MIT",
+  "supports": "linux",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+clapp provides CMake targets:
+
+    find_package(clapp CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE clapp::clapp)
+
+clapp::clapp is header-only and carries, through its INTERFACE:
+  - cxx_std_26
+  - -fno-exceptions (non-MSVC)
+  - the reflection flag detected when this port was built (clapp::reflection_flags)
+
+The reflection flag spelling is compiler-specific, so clapp must be installed with
+the same compiler that consumes it. clapp-config.cmake records the compiler used at
+install time and warns on a mismatch.
+
+Working toolchains:
+  - GCC 16+                    with -freflection
+  - clang-p2996 with libc++    with -freflection-latest
+
+clang paired with libstdc++ does not work.
