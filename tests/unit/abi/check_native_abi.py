@@ -7,7 +7,8 @@ import tempfile
 
 headers = pathlib.Path(sys.argv[2])
 compiler = shutil.which(sys.argv[3])
-if not compiler or not all((headers / name).is_file() for name in ('linux/io_uring.h', 'linux/futex.h')):
+required_headers = ('linux/io_uring.h', 'linux/futex.h', 'linux/io_uring/query.h')
+if not compiler or not all((headers / name).is_file() for name in required_headers):
     print('SKIP: native ABI oracle needs host kernel UAPI headers and a C compiler')
     raise SystemExit(77)
 source = pathlib.Path(__file__).with_name('native_oracle.c')

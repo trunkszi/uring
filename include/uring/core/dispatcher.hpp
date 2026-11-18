@@ -96,7 +96,8 @@ class StaticDispatcher {
   }
 };
 class DynamicDispatcher {
-  std::array<CompletionDelegate, 256> delegates_{};
+  // Static analyzers without reflection can misreport this field as unused.
+  [[maybe_unused]] std::array<CompletionDelegate, 256> delegates_{};
   std::size_t unrouted_count_{};
   std::array<caps::RequiredCaps, 256> requirements_{};
 
