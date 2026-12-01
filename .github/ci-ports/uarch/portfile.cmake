@@ -7,7 +7,7 @@ endif ()
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/trunkszi/uarch.git
-    REF 66e88f220c5bbf372ff901e6b528a0247d8a51ef
+    REF 7b41cd2706d4ae24cc98bcc26139c1b4d29cbb28
     FETCH_REF main
     HEAD_REF main
 )

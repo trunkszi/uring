@@ -25,8 +25,6 @@
         "VCPKG_INSTALL_OPTIONS": "--no-print-usage"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "VCPKG_MAX_CONCURRENCY": "8",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
@@ -53,8 +51,6 @@
         "VCPKG_INSTALL_OPTIONS": "--no-print-usage"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "VCPKG_MAX_CONCURRENCY": "8",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
@@ -81,8 +77,6 @@
         "VCPKG_INSTALL_OPTIONS": "--no-print-usage"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "VCPKG_MAX_CONCURRENCY": "8",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
@@ -109,8 +103,6 @@
         "VCPKG_INSTALL_OPTIONS": "--no-print-usage"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "VCPKG_MAX_CONCURRENCY": "8",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
