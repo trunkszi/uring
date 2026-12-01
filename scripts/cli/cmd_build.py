@@ -1,5 +1,6 @@
 """Configure, inspect and compile CMake targets without hiding cache drift."""
 
+import os
 import shutil
 from pathlib import Path
 
@@ -78,6 +79,8 @@ def ensure_configured(
     )
     if force_fresh or should_reconfigure(directory) or _check_cache_drift(directory, values):
         command = ["cmake", "--preset", preset, "-B", str(directory)]
+        if overlay_ports := os.environ.get("VCPKG_OVERLAY_PORTS"):
+            command.append(f"-DVCPKG_OVERLAY_PORTS={overlay_ports}")
         if force_fresh or compiler_changed:
             command.append("--fresh")
         command.extend(f"-D{k}={_cache_string(v)}" for k, v in values.items() if v is not None)

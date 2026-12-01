@@ -16,11 +16,12 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CMAKE_BUILD_PARALLEL_LEVEL: "8"
+  CLT_VCPKG_OVERLAY_REF: "88af27a10f434f1092aefa0e19afc4816611962c"
 
 jobs:
   cli-and-lint:
     name: CLI, format, and tidy
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 90
     env:
       URING_CLANG_TIDY_BIN: clang-tidy-23
@@ -30,6 +31,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system dependencies
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential ca-certificates ccache curl git gnupg ninja-build pkg-config python3 xz-utils
@@ -38,14 +40,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang-tidy-23
       - name: Install CMake 4.0+
+        if: runner.environment != 'self-hosted'
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: latest
       - name: Install uv
+        if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - name: Cache prebuilt toolchains
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
@@ -53,19 +58,16 @@ jobs:
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
       - name: Configure manifest dependencies
+        env:
+          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
-          export VCPKG_OVERLAY_PORTS="$HOME/.local/vcpkg"
-          export CCACHE_DIR="$HOME/.cache/ccache"
-          export VCPKG_DEFAULT_BINARY_CACHE="$HOME/.cache/vcpkg/archives"
-          {
-            echo "VCPKG_OVERLAY_PORTS=$VCPKG_OVERLAY_PORTS"
-            echo "CCACHE_DIR=$CCACHE_DIR"
-            echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_DEFAULT_BINARY_CACHE"
-          } >> "$GITHUB_ENV"
+          overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
+          export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
           bash .github/scripts/setup-ci-deps.sh
+          resolved_overlay="$(cat "$overlay_file")"
           cmake -DURING_TOOLCHAIN_NAME="clang-glibc" -DURING_BUILD_TESTS=ON -P cmake/UringProvisionToolchain.cmake
           mkdir -p "build/clang-glibc-release/tmp"
-          cmake --preset "clang-glibc-release"
+          cmake --preset "clang-glibc-release" -DVCPKG_OVERLAY_PORTS="${resolved_overlay}"
           triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/clang-glibc-release/CMakeCache.txt")
           echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/clang-glibc-release/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
       - name: Sync the CLI environment
@@ -82,7 +84,7 @@ jobs:
 
   release-and-verify:
     name: release ${{ matrix.toolchain }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -94,18 +96,22 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system dependencies
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential ccache git ninja-build pkg-config python3 xz-utils
       - name: Install CMake 4.0+
+        if: runner.environment != 'self-hosted'
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: latest
       - name: Install uv
+        if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - name: Cache prebuilt toolchains
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
@@ -113,19 +119,16 @@ jobs:
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-
       - name: Configure manifest dependencies
+        env:
+          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
-          export VCPKG_OVERLAY_PORTS="$HOME/.local/vcpkg"
-          export CCACHE_DIR="$HOME/.cache/ccache"
-          export VCPKG_DEFAULT_BINARY_CACHE="$HOME/.cache/vcpkg/archives"
-          {
-            echo "VCPKG_OVERLAY_PORTS=$VCPKG_OVERLAY_PORTS"
-            echo "CCACHE_DIR=$CCACHE_DIR"
-            echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_DEFAULT_BINARY_CACHE"
-          } >> "$GITHUB_ENV"
+          overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
+          export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
           bash .github/scripts/setup-ci-deps.sh
+          resolved_overlay="$(cat "$overlay_file")"
           cmake -DURING_TOOLCHAIN_NAME="${{ matrix.toolchain }}" -DURING_BUILD_TESTS=ON -P cmake/UringProvisionToolchain.cmake
           mkdir -p "build/${{ matrix.toolchain }}-release/tmp"
-          cmake --preset "${{ matrix.toolchain }}-release"
+          cmake --preset "${{ matrix.toolchain }}-release" -DVCPKG_OVERLAY_PORTS="${resolved_overlay}"
           triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/${{ matrix.toolchain }}-release/CMakeCache.txt")
           echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/${{ matrix.toolchain }}-release/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
       - name: Sync the CLI environment
@@ -175,7 +178,7 @@ jobs:
 
   sanitizers:
     name: ${{ matrix.preset }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -191,18 +194,22 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system dependencies
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential ccache git ninja-build pkg-config python3 xz-utils
       - name: Install CMake 4.0+
+        if: runner.environment != 'self-hosted'
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: latest
       - name: Install uv
+        if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - name: Cache prebuilt toolchains
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
@@ -210,19 +217,16 @@ jobs:
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
       - name: Configure manifest dependencies
+        env:
+          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
-          export VCPKG_OVERLAY_PORTS="$HOME/.local/vcpkg"
-          export CCACHE_DIR="$HOME/.cache/ccache"
-          export VCPKG_DEFAULT_BINARY_CACHE="$HOME/.cache/vcpkg/archives"
-          {
-            echo "VCPKG_OVERLAY_PORTS=$VCPKG_OVERLAY_PORTS"
-            echo "CCACHE_DIR=$CCACHE_DIR"
-            echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_DEFAULT_BINARY_CACHE"
-          } >> "$GITHUB_ENV"
+          overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
+          export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
           bash .github/scripts/setup-ci-deps.sh
+          resolved_overlay="$(cat "$overlay_file")"
           cmake -DURING_TOOLCHAIN_NAME="${{ matrix.compiler }}" -DURING_BUILD_TESTS=ON -P cmake/UringProvisionToolchain.cmake
           mkdir -p "build/${{ matrix.preset }}/tmp"
-          cmake --preset "${{ matrix.preset }}"
+          cmake --preset "${{ matrix.preset }}" -DVCPKG_OVERLAY_PORTS="${resolved_overlay}"
           triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/${{ matrix.preset }}/CMakeCache.txt")
           echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/${{ matrix.preset }}/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
       - name: Sync the CLI environment
