@@ -203,13 +203,18 @@ builds a batch dispatcher. `PayloadEncodable` accepts `bool` and unsigned
 target.
 
 ```sh
-./uring test --preset clang-glibc-release
-./uring test --preset gcc-musl-release
-./uring test --preset clang-glibc-asan-ubsan
-./uring tidy
-./uring verify all --preset clang-glibc-release
-python3 -m unittest discover -s scripts/cli/tests
+./do test --preset clang-glibc-debug -t ring_test
+./do test --preset clang-glibc-asan-ubsan -t ring_test
+./do tidy --preset clang-glibc-debug -t ring_test
+./do verify all --preset clang-glibc-debug --all
+uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
 ```
+
+Routine CI builds the Clang glibc and GCC musl Debug presets and runs core
+tests on Clang. Documentation-only and CLI-only pull requests use lightweight
+checks. Weekly runs and manual runs with `full_suite` enabled add the full
+Debug matrix, ASan/UBSan, native probe verification, clang-tidy, and installed
+package consumer checks.
 
 | Runnable executable (`build/<preset>/`) | Demonstrates |
 | --- | --- |
