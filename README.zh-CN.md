@@ -186,13 +186,16 @@ ctest --preset clang-glibc-release --output-on-failure --no-tests=error -j 8
 整数字段。链接 `uring::uring`；包使用仅头文件的 `uarch::primitives`。
 
 ```sh
-./uring test --preset clang-glibc-release
-./uring test --preset gcc-musl-release
-./uring test --preset clang-glibc-asan-ubsan
-./uring tidy
-./uring verify all --preset clang-glibc-release
-python3 -m unittest discover -s scripts/cli/tests
+./do test --preset clang-glibc-debug -t ring_test
+./do test --preset clang-glibc-asan-ubsan -t ring_test
+./do tidy --preset clang-glibc-debug -t ring_test
+./do verify all --preset clang-glibc-debug --all
+uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
 ```
+
+日常 CI 编译 Clang glibc 和 GCC musl Debug 预设，并在 Clang 上运行核心测试。
+仅文档或 CLI 的拉取请求使用轻量检查。每周定时任务及启用 `full_suite` 的手动任务
+覆盖完整 Debug 矩阵、ASan/UBSan、原生探针验证、clang-tidy 和安装包消费方检查。
 
 | 可执行示例（`build/<preset>/`） | 内容 |
 | --- | --- |
