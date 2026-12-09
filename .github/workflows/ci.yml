@@ -26,7 +26,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CMAKE_BUILD_PARALLEL_LEVEL: "8"
   PYTHONDONTWRITEBYTECODE: "1"
-  CLT_VCPKG_OVERLAY_REF: "88af27a10f434f1092aefa0e19afc4816611962c"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "4d97d4fb9d7982095ede2aada30e591dbdb5c546"
 
 jobs:
   classify:
@@ -145,12 +145,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
-          key: uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-${{ matrix.toolchain }}
+          key: uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-
       - name: Configure manifest dependencies
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
           export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
@@ -282,12 +280,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
-          key: uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
+          key: uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
       - name: Configure manifest dependencies
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
           export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
@@ -338,12 +334,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
-          key: uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
+          key: uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
       - name: Configure manifest dependencies
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
           export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
