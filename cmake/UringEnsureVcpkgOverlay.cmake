@@ -5,7 +5,7 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
   return()
 endif()
 
-set(_uring_overlay_default "$ENV{HOME}/.local/trunkszi-vcpkg")
+set(_uring_overlay_default "$ENV{HOME}/.local/trunkszi/vcpkg")
 if("${VCPKG_OVERLAY_PORTS}" STREQUAL "")
   cmake_path(CONVERT "$ENV{VCPKG_OVERLAY_PORTS}" TO_CMAKE_PATH_LIST VCPKG_OVERLAY_PORTS)
 endif()
@@ -44,7 +44,7 @@ function(_uring_clone_vcpkg_overlay destination)
   if(ssh_command STREQUAL "")
     set(ssh_command ssh)
   endif()
-  foreach(source IN ITEMS "${https}" "git@github.com:trunkszi/vcpkg.git")
+  foreach(source IN ITEMS "git@github.com:trunkszi/vcpkg.git" "${https}")
     execute_process(
       COMMAND "${CMAKE_COMMAND}" -E env GIT_TERMINAL_PROMPT=0
               "GIT_SSH_COMMAND=${ssh_command} -o BatchMode=yes -o ConnectTimeout=15"

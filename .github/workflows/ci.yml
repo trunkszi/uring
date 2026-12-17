@@ -26,7 +26,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CMAKE_BUILD_PARALLEL_LEVEL: "8"
   PYTHONDONTWRITEBYTECODE: "1"
-  TRUNKSZI_VCPKG_OVERLAY_REF: "4d97d4fb9d7982095ede2aada30e591dbdb5c546"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "b8cfd4b96924dab2cfd8844246d87daa967da383"
 
 jobs:
   classify:
@@ -149,6 +149,8 @@ jobs:
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-
       - name: Configure manifest dependencies
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
           export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
@@ -284,6 +286,8 @@ jobs:
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
       - name: Configure manifest dependencies
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
           export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
@@ -338,6 +342,8 @@ jobs:
           restore-keys: |
             uring-toolchain-v0.0.1-ubuntu22-${{ runner.os }}
       - name: Configure manifest dependencies
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           overlay_file="${RUNNER_TEMP:-/tmp}/uring-vcpkg-overlay.path"
           export VCPKG_OVERLAY_PORTS_FILE="$overlay_file"
