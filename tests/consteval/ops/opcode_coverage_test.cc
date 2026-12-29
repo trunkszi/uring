@@ -78,10 +78,14 @@ constexpr bool DirectVariants() {
          actual.file_or_splice == 11 && actual.operation_flags == 16;
 }
 static_assert(ChainStampPreserved());
+template <std::uint32_t Slot>
+concept EncodableSlot =
+    requires { typename std::integral_constant<std::uint32_t, uring::ops::detail::EncodeDirectFileIndex(Slot)>; };
+static_assert(!EncodableSlot<0xfffffffeU> && EncodableSlot<0xfffffffdU> && EncodableSlot<uring::abi::kFileIndexAlloc>);
 constexpr bool DirectFileSlots() {
   using namespace uring;
   using namespace uring::ops;
-  for (const auto slot : std::array<std::uint32_t, 4>{0, 3, 0xfffffffeU, abi::kFileIndexAlloc}) {
+  for (const auto slot : std::array<std::uint32_t, 4>{0, 3, 0xfffffffdU, abi::kFileIndexAlloc}) {
     const auto expected = slot == abi::kFileIndexAlloc ? abi::kFileIndexAlloc : slot + 1U;
     abi::FlatSqe actual{};
     PrepareOpenatDirect(-100, 0x1000, 0, 0, slot).Encode(actual);

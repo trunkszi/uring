@@ -1,10 +1,10 @@
 /** @file @brief Compile-time and runtime ring geometry descriptors and single-issuer flag builders. */
 #pragma once
-
 #include <concepts>
 #include <cstdint>
 #include <uarch/primitives.hpp>
 #include <uring/abi/uapi_io_uring.hpp>
+#include <uring/sys/syscall.hpp>
 
 namespace uring::ring {
 
@@ -91,7 +91,7 @@ inline constexpr std::uint32_t kSingleIssuerSetupFlags =
     case RingMode::kMixed64_128_16_32:
       return Mixed64_128_16_32::kSetupFlags;
   }
-  return 0U;
+  sys::Panic("invalid ring geometry");
 }
 
 [[nodiscard]] constexpr SqRingMode ToSqRingMode(RingMode mode) noexcept {
@@ -103,7 +103,7 @@ inline constexpr std::uint32_t kSingleIssuerSetupFlags =
     case RingMode::kMixed64_128_16_32:
       return SqRingMode::kSqMixed;
   }
-  return SqRingMode::kSq64;
+  sys::Panic("invalid ring geometry");
 }
 
 [[nodiscard]] constexpr CqRingMode ToCqRingMode(RingMode mode) noexcept {
@@ -115,7 +115,7 @@ inline constexpr std::uint32_t kSingleIssuerSetupFlags =
     case RingMode::kMixed64_128_16_32:
       return CqRingMode::kCqMixed;
   }
-  return CqRingMode::kCq16;
+  sys::Panic("invalid ring geometry");
 }
 
 [[nodiscard]] constexpr RingMode ToRingMode(SqRingMode sq_mode) noexcept {
@@ -127,7 +127,7 @@ inline constexpr std::uint32_t kSingleIssuerSetupFlags =
     case SqRingMode::kSqMixed:
       return RingMode::kMixed64_128_16_32;
   }
-  return RingMode::kStandard64_16;
+  sys::Panic("invalid ring geometry");
 }
 
 [[nodiscard]] constexpr RingMode ToRingMode(CqRingMode cq_mode) noexcept {
@@ -139,7 +139,7 @@ inline constexpr std::uint32_t kSingleIssuerSetupFlags =
     case CqRingMode::kCqMixed:
       return RingMode::kMixed64_128_16_32;
   }
-  return RingMode::kStandard64_16;
+  sys::Panic("invalid ring geometry");
 }
 
 [[nodiscard]] constexpr SqRingMode DetectSqRingMode(std::uint32_t setup_flags) noexcept {

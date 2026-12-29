@@ -42,7 +42,7 @@ constexpr bool ChainStampPreserved() {
 constexpr bool DirectFileSlots() {
   using namespace uring;
   using namespace uring::ops;
-  for (const auto slot : std::array<std::uint32_t, 4>{0, 3, 0xfffffffeU, abi::kFileIndexAlloc}) {
+  for (const auto slot : std::array<std::uint32_t, 4>{0, 3, 0xfffffffdU, abi::kFileIndexAlloc}) {
     const auto expected = slot == abi::kFileIndexAlloc ? abi::kFileIndexAlloc : slot + 1U;
     abi::FlatSqe actual{};
     PrepareOpenatDirect(-100, 0x1000, 0, 0, slot).Encode(actual);

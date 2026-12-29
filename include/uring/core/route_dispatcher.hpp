@@ -30,11 +30,15 @@ template <class E>
 concept SubsystemsEnum = ValidSubsystemsEnum<E>();
 template <SubsystemsEnum E>
 [[nodiscard]] constexpr std::optional<E> RouteFromSubsystemId(std::uint8_t id) noexcept {
-  template for (constexpr auto value : std::define_static_array(std::meta::enumerators_of(^^E))) {
-    constexpr auto candidate = static_cast<std::uint8_t>([:value:]);
-    if (id == candidate) return static_cast<E>(candidate);
-  }
-  return std::nullopt;
+  static constexpr auto routes = [] consteval {
+    std::array<std::optional<E>, 256> table{};
+    template for (constexpr auto value : std::define_static_array(std::meta::enumerators_of(^^E))) {
+      constexpr auto candidate = [:value:];
+      table[static_cast<std::uint8_t>(candidate)] = candidate;
+    }
+    return table;
+  }();
+  return routes[id];
 }
 namespace detail {
 template <class Fn, class... Args>

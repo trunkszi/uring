@@ -135,7 +135,7 @@ class KernelCaps final {
     abi::IoUringQueryOpcode query{};
     abi::IoUringQueryHdr header{.query_data = sys::Address(&query), .size = sizeof(query)};
     auto queried = ToResult(Backend::Register(fd->get(), abi::kRegisterQuery, &header, 0));
-    if (queried && header.result > 0) return std::unexpected(UringErrorCode::kProtocolViolation);
+    if (queried && (header.result > 0 || header.result < -4095)) return std::unexpected(UringErrorCode::kProtocolViolation);
     if (queried && header.result == 0) {
       if (*queried != 0 || header.size < sizeof(query)) return std::unexpected(UringErrorCode::kProtocolViolation);
       result.query_available = true;

@@ -132,7 +132,7 @@ constexpr bool FsCases(Coverage& seen) {
          Cover(seen, PrepareLinkat(-100, 0x131, -101, 0x132, 53),
                {.opcode = 39, .fd = -100, .offset = 0x132, .address = 0x131, .len = 0xffffff9bU, .operation_flags = 53}) &&
          Cover(seen, PrepareReadMultishot(54, 55, 0x133, 56),
-               {.opcode = 49, .flags = 32, .fd = 54, .offset = 0x133, .len = 55, .buffer_index = 56}, OpKind::kMultishot) &&
+               {.opcode = 49, .flags = 32, .fd = 54, .offset = 0x133, .len = 0, .buffer_index = 56}, OpKind::kMultishot) &&
          Cover(seen, PrepareFtruncate(57, 0x134), {.opcode = 55, .fd = 57, .offset = 0x134}) &&
          Cover(seen, PrepareReadvFixed(58, 0x135, 59, 0x136, 60, 61),
                {.opcode = 60,

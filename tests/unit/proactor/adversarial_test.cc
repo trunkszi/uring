@@ -1,5 +1,6 @@
 #include <uring/core/proactor.hpp>
 #include <uring/ops/net.hpp>
+#include <uring/ops/uring_cmd.hpp>
 using namespace uring;
 #define REQUIRE(condition)             \
   do {                                 \
@@ -75,6 +76,33 @@ int ExhaustAndDrain() {
   return 0;
 }
 int main() {
+  ScriptedProactor engine{std::in_place, 8U, 16U, RingMode::kFull128_32};
+  REQUIRE(engine.InternalCancelToken() == ScriptedProactor::InternalCancelToken(engine.Instance()));
+  auto rejects = [&](const auto& op) {
+    auto a = engine.Arm(1, op);
+    auto b = engine.ArmChain(1, ops::PrepareNop(), op);
+    return !a && !b && a.error() == UringErrorCode::kInvalid && b.error() == UringErrorCode::kInvalid;
+  };
+  REQUIRE(rejects(ops::PrepareTimeout(0, 0, abi::kTimeoutMultishot)));
+  REQUIRE(rejects(ops::PrepareUringCmd(1, 0, {}, abi::kUringCmdMultishot)));
+  REQUIRE(rejects(ops::PrepareUringCmd128(1, 0, {}, abi::kUringCmdMultishot)));
+  auto check = [&](const auto& op, std::uint32_t expected) {
+    auto token = engine.ArmMultishot(1, op);
+    if (!token) return false;
+    auto flags = engine.Backend().Sq().SlotAt(engine.Backend().Sq().Tail() - 1).operation_flags;
+    engine.Backend().ScriptCqe(*token, 0, abi::kCqeMore);
+    engine.Backend().ScriptCqe(*token, 0);
+    Sink sink;
+    SingleDispatcher dispatcher{sink};
+    return engine.Tick(dispatcher) && sink.count == 2 && flags == expected && !engine.Contains(*token);
+  };
+  REQUIRE(check(ops::PrepareTimeoutMultishot(0, 0), abi::kTimeoutMultishot));
+  REQUIRE(check(ops::PrepareUringCmdMultishot(1, 0, {}), abi::kUringCmdMultishot));
+  REQUIRE(check(ops::PrepareUringCmd128Multishot(1, 0, {}), abi::kUringCmdMultishot));
+  auto valid = engine.Arm(1, ops::PrepareTimeout(0, 0, abi::kUringCmdMultishot));
+  REQUIRE(valid);
+  engine.Backend().ScriptCqe(*valid, 0);
+  REQUIRE(engine.Shutdown());
   if (auto result = ExtendedCompletion()) return result;
   if (auto result = ChainNotification()) return result;
   return ExhaustAndDrain();

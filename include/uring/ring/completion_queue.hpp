@@ -5,12 +5,17 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <uarch/primitives.hpp>
 #include <uring/abi/uapi_io_uring.hpp>
 #include <uring/core/completion.hpp>
 #include <uring/ring/ring_geometry.hpp>
 
+namespace uring {
+template <class, unsigned, unsigned>
+class BasicProactor;
+}
 namespace uring::ring {
 
 struct alignas(16) ReapedCqe {
@@ -81,13 +86,14 @@ class CqCursor final {
 
   [[nodiscard]] static CqCursor FromMappedRing(std::span<std::byte> cq_ring, const abi::IoUringParams& params) noexcept {
     auto* base = cq_ring.data();
-    auto* head = reinterpret_cast<std::uint32_t*>(base + params.cq_off.head);
-    auto* tail = reinterpret_cast<std::uint32_t*>(base + params.cq_off.tail);
-    const auto mask = *reinterpret_cast<const std::uint32_t*>(base + params.cq_off.ring_mask);
-    const auto entries = *reinterpret_cast<const std::uint32_t*>(base + params.cq_off.ring_entries);
-    auto* overflow = reinterpret_cast<std::uint32_t*>(base + params.cq_off.overflow);
-    auto* flags = params.cq_off.flags != 0U ? reinterpret_cast<std::uint32_t*>(base + params.cq_off.flags) : nullptr;
-    const auto* cqes = reinterpret_cast<const abi::FlatCqe*>(base + params.cq_off.cqes);
+    auto* head = std::launder(reinterpret_cast<std::uint32_t*>(base + params.cq_off.head));
+    auto* tail = std::launder(reinterpret_cast<std::uint32_t*>(base + params.cq_off.tail));
+    const auto mask = *std::launder(reinterpret_cast<const std::uint32_t*>(base + params.cq_off.ring_mask));
+    const auto entries = *std::launder(reinterpret_cast<const std::uint32_t*>(base + params.cq_off.ring_entries));
+    auto* overflow = std::launder(reinterpret_cast<std::uint32_t*>(base + params.cq_off.overflow));
+    auto* flags =
+        params.cq_off.flags != 0U ? std::launder(reinterpret_cast<std::uint32_t*>(base + params.cq_off.flags)) : nullptr;
+    const auto* cqes = std::launder(reinterpret_cast<const abi::FlatCqe*>(base + params.cq_off.cqes));
     return {head, tail, mask, entries, overflow, flags, cqes, DetectCqRingMode(params.flags)};
   }
 
@@ -97,7 +103,42 @@ class CqCursor final {
   [[nodiscard]] constexpr std::uint32_t RingEntries() const noexcept { return ring_entries_; }
   [[nodiscard]] constexpr std::uint32_t SharedHead() const noexcept { return LoadAcquire(head_); }
   [[nodiscard]] constexpr std::uint32_t Tail() const noexcept { return LoadAcquire(tail_); }
-  [[nodiscard]] constexpr std::uint32_t Available() const noexcept { return Tail() - SharedHead(); }
+
+ private:
+  template <class, unsigned, unsigned>
+  friend class uring::BasicProactor;
+  friend class ScriptedRing;
+  template <class Visit>
+  constexpr void Inspect(Visit visit) const noexcept {
+    auto head = SharedHead();
+    const auto tail = Tail();
+
+    while (head != tail) {
+      const auto& raw = cqes_[(head & mask_) * (cq_mode_ == CqRingMode::kCq32 ? 2U : 1U)];
+      const auto step = cq_mode_ == CqRingMode::kCqMixed && (raw.flags & abi::kCqe32) != 0 ? 2U : 1U;
+      if (tail - head < step) break;
+      if ((raw.flags & abi::kCqeSkip) == 0 && visit(raw)) break;
+      head += step;
+    }
+  }
+  [[nodiscard]] constexpr bool TerminalPending(UserDataToken token) const noexcept {
+    bool found = false;
+    Inspect([&](const abi::FlatCqe& raw) noexcept {
+      found = raw.user_data == token.raw() && (raw.flags & (abi::kCqeMore | abi::kCqeNotif)) == 0;
+      return found;
+    });
+    return found;
+  }
+
+ public:
+  [[nodiscard]] constexpr std::uint32_t Available() const noexcept {
+    std::uint32_t count = 0;
+    Inspect([&](const abi::FlatCqe& raw) noexcept {
+      if (Slot(UserDataToken::from_raw(raw.user_data)) != 0) ++count;
+      return false;
+    });
+    return count;
+  }
   [[nodiscard]] constexpr std::uint32_t OverflowCount() const noexcept { return LoadAcquire(overflow_); }
   [[nodiscard]] constexpr std::uint32_t Flags() const noexcept { return LoadAcquire(flags_); }
 
@@ -109,16 +150,20 @@ class CqCursor final {
     const std::uint32_t tail = LoadAcquire(tail_);
     std::size_t count = 0U;
 
+    auto* __restrict output = out.data();
+    const auto* __restrict entries = cqes_;
     while (head != tail && count < out.size()) {
+      if (tail - head > 4U)
+        uarch::mem::prefetch_read<uarch::mem::L1>(entries[((head + 4U) & mask_) * (cq_mode_ == CqRingMode::kCq32 ? 2U : 1U)]);
       const std::uint32_t index = head & mask_;
       if (cq_mode_ == CqRingMode::kCq32) {
-        const abi::FlatCqe& raw = cqes_[index * 2U];
-        const abi::FlatCqe& ext = cqes_[index * 2U + 1U];
+        const abi::FlatCqe& raw = entries[index * 2U];
+        const abi::FlatCqe& ext = entries[index * 2U + 1U];
         head += 1U;
         if ((raw.flags & abi::kCqeSkip) != 0U) {
           continue;
         }
-        out[count] = ReapedCqe{
+        output[count] = ReapedCqe{
             .completion =
                 Completion{
                     .token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags | abi::kCqe32},
@@ -126,30 +171,30 @@ class CqCursor final {
         };
         ++count;
       } else if (cq_mode_ == CqRingMode::kCqMixed) {
-        const abi::FlatCqe& raw = cqes_[index];
+        const abi::FlatCqe& raw = entries[index];
         const bool is_32 = (raw.flags & abi::kCqe32) != 0U;
         const std::uint32_t step = is_32 ? 2U : 1U;
         if (tail - head < step) {
           break;
         }
         const std::array<std::uint64_t, 2> extra =
-            is_32 ? UnpackExtension(cqes_[(index + 1U) & mask_]) : std::array<std::uint64_t, 2>{0ULL, 0ULL};
+            is_32 ? UnpackExtension(entries[(index + 1U) & mask_]) : std::array<std::uint64_t, 2>{0ULL, 0ULL};
         head += step;
         if ((raw.flags & abi::kCqeSkip) != 0U) {
           continue;
         }
-        out[count] = ReapedCqe{
+        output[count] = ReapedCqe{
             .completion = Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags},
             .extra = extra,
         };
         ++count;
       } else {
-        const abi::FlatCqe& raw = cqes_[index];
+        const abi::FlatCqe& raw = entries[index];
         head += 1U;
         if ((raw.flags & abi::kCqeSkip) != 0U) {
           continue;
         }
-        out[count] = ReapedCqe{
+        output[count] = ReapedCqe{
             .completion = Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags},
             .extra = {0ULL, 0ULL},
         };
@@ -170,26 +215,30 @@ class CqCursor final {
     const std::uint32_t tail = LoadAcquire(tail_);
     std::size_t count = 0U;
 
+    auto* __restrict output = out.data();
+    const auto* __restrict entries = cqes_;
     while (head != tail && count < out.size()) {
+      if (tail - head > 4U)
+        uarch::mem::prefetch_read<uarch::mem::L1>(entries[((head + 4U) & mask_) * (cq_mode_ == CqRingMode::kCq32 ? 2U : 1U)]);
       const std::uint32_t index = head & mask_;
       if (cq_mode_ == CqRingMode::kCq32) {
-        const abi::FlatCqe& raw = cqes_[index * 2U];
+        const abi::FlatCqe& raw = entries[index * 2U];
         head += 1U;
         if ((raw.flags & abi::kCqeSkip) != 0U) continue;
-        out[count++] =
+        output[count++] =
             Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags | abi::kCqe32};
       } else if (cq_mode_ == CqRingMode::kCqMixed) {
-        const abi::FlatCqe& raw = cqes_[index];
+        const abi::FlatCqe& raw = entries[index];
         const std::uint32_t step = ((raw.flags & abi::kCqe32) != 0U) ? 2U : 1U;
         if (tail - head < step) break;
         head += step;
         if ((raw.flags & abi::kCqeSkip) != 0U) continue;
-        out[count++] = Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags};
+        output[count++] = Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags};
       } else {
-        const abi::FlatCqe& raw = cqes_[index];
+        const abi::FlatCqe& raw = entries[index];
         head += 1U;
         if ((raw.flags & abi::kCqeSkip) != 0U) continue;
-        out[count++] = Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags};
+        output[count++] = Completion{.token = UserDataToken::from_raw(raw.user_data), .result = raw.res, .flags = raw.flags};
       }
     }
 

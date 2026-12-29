@@ -11,6 +11,8 @@
 #include "../../support/host_kernel.hpp"
 using namespace uring;
 int BasicModes() {
+  auto defaults = Proactor::Builder().BuildScripted();
+  if (!defaults || defaults->Config().entries > 64 || Proactor::Builder().Entries(0x80000000U).BuildScripted()) return 111;
   ProactorConfig config;
   config.setup_flags = abi::kSetupSqPoll;
   if (config.Validate()) return 1;
@@ -61,6 +63,7 @@ struct CountingRing {
   bool reject{};
   std::uint32_t last_flags{};
   unsigned sync_cancels{};
+  unsigned fail_at{};
   std::array<UserDataToken, 8> sync_targets{};
   std::uint32_t last_minimum{};
   bool bounded_cancel{true};
@@ -99,6 +102,7 @@ struct CountingRing {
       const auto* cancel = static_cast<const abi::IoUringSyncCancelReg*>(arg);
       if (sync_cancels < sync_targets.size()) sync_targets[sync_cancels] = UserDataToken::from_raw(cancel->addr);
       ++sync_cancels;
+      if (sync_cancels == fail_at) return Result<std::int64_t>{std::unexpected(UringErrorCode::kAgain)};
       bounded_cancel &= cancel->timeout.tv_sec == 0 && cancel->timeout.tv_nsec == 0;
     }
     return ring.Register(opcode, arg, size);
@@ -120,7 +124,7 @@ int IdleAndPublication() {
   engine.Backend().reject = true;
   engine.Backend().fail = UringErrorCode::kAgain;
   submitted = engine.Submit();
-  if (!submitted || *submitted != 1 || engine.Backend().Sq().UnflushedCount() != 0) return 26;
+  if (!submitted || *submitted != 0 || engine.Backend().Sq().UnflushedCount() != 0) return 26;
   submitted = engine.Submit();
   if (!submitted || *submitted != 0) return 29;
   engine.Backend().reject = false;
@@ -262,7 +266,9 @@ int FlaggedPoll() {
 int RegisteredFlaggedPoll() {
   auto backend = KernelRing::CreateNoMmap(8, RingMode::kStandard64_16, abi::kSetupRegisteredFdOnly | abi::kSetupTaskrunFlag);
   if (!backend) return 86;
-  Proactor engine{std::move(*backend)};
+  auto created = Proactor::CreateFromBackend(std::move(*backend));
+  if (!created) return 86;
+  auto& engine = *created;
   if (engine.Backend().Fd() != -1 || !engine.Backend().HasRegisteredFd()) return 87;
   return CheckFlaggedPoll(engine);
 }
@@ -369,7 +375,94 @@ int IdleWaitAndSyncChain() {
   return kernel->Shutdown() ? 0 : 108;
 }
 
+struct DelayedCancel {
+  ScriptedRing& ring;
+  unsigned attempts{};
+  auto& Sq() const noexcept { return ring.Sq(); }
+  auto& Cq() const noexcept { return ring.Cq(); }
+  auto Submit() noexcept { return ring.Submit(); }
+  auto SubmitAndWait(std::uint32_t minimum) noexcept { return ring.SubmitAndWait(minimum); }
+  Result<std::int64_t> Register(std::uint32_t op, const void*, std::uint32_t) noexcept {
+    if (op != abi::kRegisterSyncCancel) return std::unexpected(UringErrorCode::kInvalid);
+    ++attempts;
+    return std::unexpected(UringErrorCode::kNoEntry);
+  }
+};
+int SqPollCancelRace() {
+  using Engine = BasicProactor<DelayedCancel>;
+  auto arena = Engine::ArenaStorage::Create();
+  if (!arena) return 128;
+  ScriptedRing ring;
+  ring.SetAutoCompleteNops(false);
+  Engine engine{DelayedCancel{ring}, std::move(*arena), ProactorConfig{.mode = ProactorMode::SqPoll()}};
+  auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+  auto token = engine.Arm(1, ops::PrepareNop());
+  if (!token || !engine.EnqueueControl(1, {{*token, engine.Instance()}, 0, ControlKind::kSyncCancel, 0})) return 129;
+  auto first = engine.Tick(sink);
+  auto retry = engine.Tick(sink);
+  ring.ScriptCqe(*token, 0);
+  auto finished = engine.Tick(sink);
+  if (first || first.error() != UringErrorCode::kAgain || retry || retry.error() != UringErrorCode::kAgain) return 130;
+  if (!finished || engine.Backend().attempts != 2 || engine.InFlight() != 0 || !engine.Shutdown()) return 131;
+  return 0;
+}
+int RetryChain() {
+  BasicProactor<CountingRing> engine{std::in_place};
+  auto& backend = engine.Backend();
+  backend.ring.SetAutoCompleteNops(false);
+  backend.fail_at = 2;
+  auto chain = engine.ArmChain(1, ops::PrepareNop(), ops::PrepareNop(), ops::PrepareNop());
+  if (!chain || !engine.EnqueueControl(1, {{*chain, engine.Instance()}, 0, ControlKind::kSyncCancel, 0})) return 120;
+  auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+  auto failed = engine.Tick(sink);
+  if (failed || failed.error() != UringErrorCode::kAgain || !engine.Tick(sink)) return 121;
+  for (std::uint8_t member = 0; member < 3; ++member) backend.ring.ScriptCqe(ring::WithChainMember(*chain, member), -125);
+  if (!engine.Tick(sink) || backend.sync_cancels != 4 || Member(backend.sync_targets[2]) != 1 ||
+      Member(backend.sync_targets[3]) != 2)
+    return 122;
+  return 0;
+}
+struct WakeRing : FlagRing {
+  std::uint32_t observed{};
+  abi::IoUringParams params{.features = abi::kFeatMinTimeout};
+  const auto& Params() const noexcept { return params; }
+  Result<std::uint32_t> EnterRegisteredOrRaw(std::uint32_t count, std::uint32_t, std::uint32_t options, const void*,
+                                             std::size_t) noexcept {
+    observed = options;
+    if (interrupt || count != 0) return std::unexpected(UringErrorCode::kIo);
+    return 0U;
+  }
+};
+int WakeAndWait() {
+  WakeRing ring;
+  ProactorConfig config{.mode = ProactorMode::SqPoll()};
+  config.mode.event_driven.batch_wait_usec = 1;
+  if (!ring.Sq().TryReserve64()) return 123;
+  static_cast<void>(ring.Sq().FlushTail());
+  ring.flags = abi::kSqNeedWakeup;
+  auto enter = [&] { return detail::EnterConfigured(ring, config, 0, std::nullopt); };
+  if (!enter() || ring.observed != abi::kEnterSqWakeup) return 124;
+  for (auto flag : {abi::kSqCqOverflow, abi::kSqTaskrun}) {
+    ring.flags = flag;
+    if (!enter() || ring.observed != (abi::kEnterGetevents | abi::kEnterExtArg)) return 125;
+  }
+  ring.interrupt = true;
+  auto failed = enter();
+  if (failed || failed.error() != UringErrorCode::kIo) return 126;
+  struct Clock {
+    std::chrono::nanoseconds now() const noexcept { return {}; }
+  };
+  ScriptedProactor engine{std::in_place};
+  auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+  auto result = engine.ShutdownWith(sink, std::nullopt, 0, Clock{});
+  if (result || result.error() != UringErrorCode::kTimedOut || !engine.ShutdownWith(sink, std::nullopt, 1, Clock{})) return 127;
+  return 0;
+}
+static_assert(!std::is_constructible_v<Proactor, KernelRing&&> && !std::is_constructible_v<Proactor, std::in_place_t>);
 int main() {
+  if (auto result = SqPollCancelRace()) return result;
+  if (auto result = RetryChain()) return result;
+  if (auto result = WakeAndWait()) return result;
   if (auto result = IdleWaitAndSyncChain()) return result;
   if (auto result = PollFlagsAndBounds()) return result;
   if (auto result = FlaggedPoll()) return result;

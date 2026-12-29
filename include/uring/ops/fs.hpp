@@ -145,10 +145,9 @@ using WritevFixed = detail::Operation<abi::kOpWritevFixed>;
                  .len = static_cast<std::uint32_t>(new_directory),
                  .operation_flags = flags}};
 }
-[[nodiscard]] constexpr ReadMultishot PrepareReadMultishot(std::int32_t fd, std::uint32_t length, std::uint64_t offset,
+[[nodiscard]] constexpr ReadMultishot PrepareReadMultishot(std::int32_t fd, std::uint32_t, std::uint64_t offset,
                                                            std::uint16_t group) noexcept {
-  return ReadMultishot{{.fd = fd, .offset = offset, .len = length, .buffer_index = group}}
-      .WithSqeFlags<abi::kSqeBufferSelect>();
+  return ReadMultishot{{.fd = fd, .offset = offset, .len = 0, .buffer_index = group}}.WithSqeFlags<abi::kSqeBufferSelect>();
 }
 [[nodiscard]] constexpr Ftruncate PrepareFtruncate(std::int32_t fd, std::uint64_t length) noexcept {
   return Ftruncate{{.fd = fd, .offset = length}};

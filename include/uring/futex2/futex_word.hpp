@@ -21,6 +21,8 @@ static_assert(uarch::assert_layout<FutexNumaWord32, 8, 8, 0, 4>() && uarch::Regi
               uarch::GprPair<FutexNumaWord32> && uarch::layout::sysv_classify<FutexNumaWord32>().registers == 1);
 static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free && std::atomic_ref<std::uint32_t>::required_alignment <= 4);
 
+using IsolatedFutexWord32 = uarch::Isolated<FutexWord32>;
+using IsolatedFutexNumaWord32 = uarch::Isolated<FutexNumaWord32>;
 template <class T>
 concept SupportedWord = std::same_as<T, FutexWord32> || std::same_as<T, FutexNumaWord32>;
 template <SupportedWord Word>

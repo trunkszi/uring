@@ -7,7 +7,7 @@
 namespace uring::ops {
 template <bool kCqe32 = false>
 using UringCmdOp = detail::Operation<abi::kOpUringCmd, OpKind::kOneShot, 1, kCqe32>;
-template <bool kCqe32 = false>
+template <bool kCqe32 = false, OpKind KindValue = OpKind::kOneShot>
 // Keep only the owned command and its parameters so preparation avoids a full SQE temporary.
 class UringCmd128Op {
   std::int32_t fd_{-1};
@@ -16,7 +16,7 @@ class UringCmd128Op {
   std::uint32_t sqe_flags_{};
   UserDataToken token_{};
   std::array<std::byte, 80> payload_{};
-  using Metadata = detail::Operation<abi::kOpUringCmd128, OpKind::kOneShot, 2, kCqe32>;
+  using Metadata = detail::Operation<abi::kOpUringCmd128, KindValue, 2, kCqe32>;
   [[gnu::always_inline]] constexpr void CopyPayloadWords(abi::FlatSqe128& sqe) const noexcept {
     const auto words = std::bit_cast<std::array<std::uint64_t, 10>>(payload_);
     sqe.sqe.address3 = words[0];
@@ -30,7 +30,7 @@ class UringCmd128Op {
   using Sqe = abi::FlatSqe128;
   static constexpr std::uint32_t kOpcode = abi::kOpUringCmd128;
   static constexpr std::size_t kSqeSlots = 2;
-  static constexpr OpKind kKind = OpKind::kOneShot;
+  static constexpr OpKind kKind = KindValue;
   static constexpr bool kRequiresCqe32 = kCqe32;
   static constexpr bool kUntracked = false;
   constexpr UringCmd128Op() noexcept = default;
@@ -93,5 +93,22 @@ template <bool kCqe32 = false>
                                                                  const std::array<std::byte, 80>& payload,
                                                                  std::uint32_t flags = 0) noexcept {
   return UringCmd128Op<kCqe32>{fd, command, payload, flags};
+}
+template <bool kCqe32 = false>
+[[nodiscard]] constexpr auto PrepareUringCmdMultishot(std::int32_t fd, std::uint32_t command,
+                                                      const std::array<std::byte, 16>& payload,
+                                                      std::uint32_t flags = 0) noexcept {
+  const auto words = std::bit_cast<std::array<std::uint64_t, 2>>(payload);
+  return detail::Operation<abi::kOpUringCmd, OpKind::kMultishot, 1, kCqe32>{{.fd = fd,
+                                                                             .offset = command,
+                                                                             .operation_flags = flags | abi::kUringCmdMultishot,
+                                                                             .address3 = words[0],
+                                                                             .extra = words[1]}};
+}
+template <bool kCqe32 = false>
+[[nodiscard]] constexpr auto PrepareUringCmd128Multishot(std::int32_t fd, std::uint32_t command,
+                                                         const std::array<std::byte, 80>& payload,
+                                                         std::uint32_t flags = 0) noexcept {
+  return UringCmd128Op<kCqe32, OpKind::kMultishot>{fd, command, payload, flags | abi::kUringCmdMultishot};
 }
 }  // namespace uring::ops
