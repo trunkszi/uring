@@ -12,3 +12,12 @@ if(URING_QUAL_PROFILE STREQUAL "release" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}
     message(STATUS "abi_oracle_c is unavailable: no UAPI headers at ${uapi_include}")
   endif()
 endif()
+
+if(URING_QUAL_PROFILE STREQUAL "release")
+  uring_add_qual_executable(uapi_oracle_cpp SOURCES uapi_oracle_cpp.cpp)
+endif()
+
+uring_add_qual_fuzz_target(fuzz_uapi_cqe SOURCES fuzz_uapi_cqe.cpp)
+uring_add_qual_fuzz_target(fuzz_slab_stateful SOURCES fuzz_slab_stateful.cpp)
+uring_add_qual_fuzz_target(fuzz_payload_route SOURCES fuzz_payload_route.cpp)
+uring_add_qual_fuzz_target(fuzz_buffer_ring SOURCES fuzz_buffer_ring.cpp)
