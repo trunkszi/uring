@@ -1,12 +1,13 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
-#include <atomic>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -24,16 +25,20 @@ static_assert(qual::kAddressSanitizer != qual::kThreadSanitizer);
 
 bool CompletionLifetime(unsigned seed) {
   OperationSlab<std::uint64_t, 2> slab(1, seed);
-  // Reject malformed, null, wrong-subsystem, and out-of-range completion tokens.
+  // Reject null and out-of-range completion tokens.
   const auto bad_slot = MakeToken(99, 0, 1, 1);
-  const auto bad_sub = MakeToken(0, 0, 2, 1);
-  if (slab.Complete(kNullToken, CqeClass::kTerminal) || slab.Complete(bad_slot, CqeClass::kTerminal) ||
-      slab.Complete(bad_sub, CqeClass::kTerminal)) {
+  if (slab.Complete(kNullToken, CqeClass::kTerminal) || slab.Complete(bad_slot, CqeClass::kTerminal)) {
     return false;
   }
 
   const auto once = slab.TryAllocate(OpKind::kOneShot);
-  if (!once || !slab.Arm(*once) || slab.Complete(*once, CqeClass::kMore) || slab.Complete(*once, CqeClass::kNotification) ||
+  if (!once || !slab.Arm(*once)) return false;
+  // Reject wrong subsystem against a live allocated non-zero slot with matching generation.
+  const auto bad_sub = MakeToken(Slot(*once), 0, 2, Generation(*once));
+  if (slab.Contains(bad_sub) || slab.Get(bad_sub) || slab.Complete(bad_sub, CqeClass::kTerminal)) {
+    return false;
+  }
+  if (slab.Complete(*once, CqeClass::kMore) || slab.Complete(*once, CqeClass::kNotification) ||
       !slab.Complete(*once, CqeClass::kTerminal) || slab.Complete(*once, CqeClass::kTerminal) || !slab.FinishDispatch(*once)) {
     return false;
   }
@@ -45,26 +50,33 @@ bool CompletionLifetime(unsigned seed) {
     return false;
   }
 
+  // Chain operation: reject duplicate kMore, duplicate kNotification, and duplicate kTerminal per member.
   const auto chain = slab.TryAllocate(OpKind::kChain, 2);
-  if (!chain || !slab.Arm(*chain) || !slab.Complete(*chain, CqeClass::kTerminal) ||
+  if (!chain || !slab.Arm(*chain) || !slab.Complete(*chain, CqeClass::kMore) || slab.Complete(*chain, CqeClass::kMore) ||
+      !slab.Complete(*chain, CqeClass::kNotification) || slab.Complete(*chain, CqeClass::kNotification) ||
       slab.Complete(*chain, CqeClass::kTerminal)) {
     return false;
   }
   const auto last = ring::WithChainMember(*chain, 1);
-  return slab.Complete(last, CqeClass::kTerminal) && slab.FinishDispatch(*chain) && slab.FinishDispatch(last) &&
-         !slab.Get(last);
+  return slab.Complete(last, CqeClass::kTerminal) && !slab.Complete(last, CqeClass::kTerminal) && slab.FinishDispatch(*chain) &&
+         slab.FinishDispatch(*chain) && slab.FinishDispatch(last) && !slab.Get(last);
 }
 
 bool WideSubmission(unsigned seed) {
   ScriptedRing backend(4, 8, RingMode::kMixed64_128_16_32);
   auto& sq = backend.Sq();
-  for (unsigned i = 0; i < 3; ++i) {
+  // Advance sq_head to 1, then queue 2 narrow SQEs so local_tail lands on wrap slot 3 with
+  // exactly 2 free slots remaining; wraparound TryReserve128 needs pad(1) + wide(2) = 3 slots.
+  auto first = sq.TryReserve64();
+  if (!first) return false;
+  (*first)->user_data = MakeToken(0, 0, 1, seed).raw();
+  if (!backend.Submit()) return false;
+  for (unsigned i = 1; i < 3; ++i) {
     auto slot = sq.TryReserve64();
     if (!slot) return false;
     (*slot)->user_data = MakeToken(i, 0, 1, seed + i).raw();
   }
-  // Only one physical slot remains before submission; wide wrap reservation needs pad + 2 units.
-  if (sq.TryReserve128()) return false;
+  if (sq.FreeSlots() != 2U || sq.TryReserve128()) return false;
   if (!backend.Submit()) return false;
 
   auto wide = sq.TryReserve128();
@@ -79,39 +91,74 @@ bool WideSubmission(unsigned seed) {
 }
 
 bool BufferWrap(unsigned seed) {
-  // Non-incremental ring must reject kCqeBufMore while permitting normal leases.
+  // Non-incremental ring: reject kCqeBufMore, validate successful bundle leases, and reject
+  // bundle requests with insufficient age or stale history wraparound.
   alignas(64) std::array<abi::IoUringBuf, 4> std_desc{};
   std::array<std::byte, 256> std_bytes{};
   auto non_inc = resources::ProvidedBufferRing::CreateInMemory(std_desc, std_bytes, 64, 2, false);
   if (!non_inc || non_inc->AcquireLease(16, abi::kCqeBuffer | abi::kCqeBufMore)) return false;
   {
-    auto ok = non_inc->AcquireLease(16, abi::kCqeBuffer);
-    if (!ok || ok->Bytes().size() != 16) return false;
+    auto bundle = non_inc->AcquireBundleLease(100, abi::kCqeBuffer | (0U << abi::kCqeBufferShift));
+    if (!bundle || bundle->BufferCount() != 2U || bundle->BufferIdAt(0) != 0U || bundle->BufferIdAt(1) != 1U ||
+        bundle->SpanAt(0).size() != 64U || bundle->SpanAt(1).size() != 36U) {
+      return false;
+    }
+    // Unregister MUST fail with kBusy while any lease is still live.
+    if (non_inc->Unregister()) return false;
   }
+  // bid 1 was just republished at slot 5 while local_tail is 6 (age = 1 < count = 2): must fail.
+  if (non_inc->AcquireBundleLease(100, abi::kCqeBuffer | (1U << abi::kCqeBufferShift))) return false;
+  // Advance local_tail by 8 via bid 1 alone so bid 0's history entry wraps past 2 * ring_entries.
+  for (unsigned i = 0; i < 8; ++i) {
+    auto step = non_inc->AcquireLease(64, abi::kCqeBuffer | (1U << abi::kCqeBufferShift));
+    if (!step) return false;
+  }
+  // bid 0 now has age >= 2 * ring_entries and SlotBidAt(start_slot, 0) != 0: bundle must fail.
+  if (non_inc->AcquireBundleLease(64, abi::kCqeBuffer | (0U << abi::kCqeBufferShift))) return false;
+  // Wrap local_tail full 16-bit cycle back to age == 2 while bid 0's history slot holds bid 1:
+  // only SlotBidAt(start_slot, 0) != start_bid can reject this stale start_bid.
+  for (unsigned i = 0; i < 65528U; ++i) {
+    auto step = non_inc->AcquireLease(64, abi::kCqeBuffer | (1U << abi::kCqeBufferShift));
+    if (!step) return false;
+  }
+  if (non_inc->AcquireBundleLease(64, abi::kCqeBuffer | (0U << abi::kCqeBufferShift))) return false;
 
-  // Incremental ring must reject bundle leases, track disjoint segment offsets, reject overflow,
-  // hold recycling until all prior leases drop, and survive 16-bit SharedTail wraparound.
+  // Incremental ring: reject bundle leases, enforce cumulative length bounds, defer recycling
+  // until final CQE + all leases end, and survive 16-bit SharedTail wraparound.
   alignas(64) std::array<abi::IoUringBuf, 4> desc{};
   std::array<std::byte, 256> bytes{};
   auto buffers = resources::ProvidedBufferRing::CreateInMemory(desc, bytes, 64, 1, true);
   if (!buffers || buffers->AcquireBundleLease(1, abi::kCqeBuffer)) return false;
   {
-    const std::uint32_t bid_flags = abi::kCqeBuffer | ((seed & 3U) << abi::kCqeBufferShift);
-    auto seg1 = buffers->AcquireLease(24, bid_flags | abi::kCqeBufMore);
+    const std::uint32_t bid = seed & 3U;
+    const std::uint32_t bid_flags = abi::kCqeBuffer | (bid << abi::kCqeBufferShift);
+    const auto tail_before = buffers->SharedTail();
+    // Releasing all active incremental leases before final CQE (kernel_done == false) MUST NOT
+    // recycle SharedTail or reset consumed_offsets_.
+    auto seg0 = buffers->AcquireLease(20, bid_flags | abi::kCqeBufMore);
+    if (!seg0) return false;
+    const std::byte* const buf_base = seg0->Bytes().data();
+    seg0->Release();
+    if (buffers->SharedTail() != tail_before) return false;
+
+    auto seg1 = buffers->AcquireLease(20, bid_flags | abi::kCqeBufMore);
     auto seg2 = buffers->AcquireLease(0, bid_flags | abi::kCqeBufMore);
-    auto seg3 = buffers->AcquireLease(20, bid_flags);
-    if (!seg1 || !seg2 || !seg3) return false;
-    if (seg2->Bytes().data() != seg1->Bytes().data() + 24 || seg3->Bytes().data() != seg1->Bytes().data() + 24) {
+    if (!seg1 || !seg2) return false;
+    if (seg1->Bytes().data() != buf_base + 20 || seg2->Bytes().data() != buf_base + 40) return false;
+    // Cumulative length overflow: 30 <= stride(64) and 25 <= stride(64), but 40 + 25 > 64.
+    if (buffers->AcquireLease(30, bid_flags) || buffers->AcquireLease(25, bid_flags | abi::kCqeBufMore)) {
       return false;
     }
-    // Further incremental segment after final CQE (kernel_done) or oversized length must fail.
-    if (buffers->AcquireLease(1, bid_flags) || buffers->AcquireLease(65, abi::kCqeBuffer)) return false;
+    seg2->Release();
+    if (buffers->SharedTail() != tail_before) return false;
+    // Exact remaining 24 bytes fit (40 + 24 == 64) and mark kernel_done.
+    auto seg3 = buffers->AcquireLease(24, bid_flags);
+    if (!seg3 || seg3->Bytes().data() != buf_base + 40) return false;
+    // Further segment after final CQE (kernel_done) must fail; Unregister while leased must fail.
+    if (buffers->AcquireLease(1, bid_flags) || buffers->Unregister()) return false;
     std::memset(seg1->Bytes().data(), 0x31, seg1->Bytes().size());
     std::memset(seg3->Bytes().data(), 0x72, seg3->Bytes().size());
-    const auto tail_before = buffers->SharedTail();
     seg3->Release();
-    if (buffers->SharedTail() != tail_before) return false;
-    seg2->Release();
     if (buffers->SharedTail() != tail_before) return false;
     seg1->Release();
     if (buffers->SharedTail() != static_cast<std::uint16_t>(tail_before + 1U)) return false;
@@ -130,6 +177,10 @@ bool BufferWrap(unsigned seed) {
   for (unsigned i = 0; i < 2; ++i) {
     auto mapped = resources::ProvidedBufferRing::CreateKernelMapped(*kernel, 4, 64, 7, bytes);
     if (!mapped || mapped->SharedTail() != 4) return false;
+    {
+      auto live = mapped->AcquireLease(16, abi::kCqeBuffer);
+      if (!live || mapped->Unregister()) return false;
+    }
   }
   return true;
 }
@@ -258,43 +309,94 @@ bool FutexHandoff(unsigned seed) {
   return main_ok && worker_ok;
 }
 
+abi::AbsoluteDeadline MonotonicAfterMs(std::int64_t ms) noexcept {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  std::int64_t nsec = ts.tv_nsec + ms * 1'000'000;
+  std::int64_t sec = ts.tv_sec + nsec / 1'000'000'000;
+  nsec %= 1'000'000'000;
+  return abi::AbsoluteDeadline{.time = {sec, nsec}, .clock = abi::FutexClock::kMonotonic, .reserved = 0};
+}
+
 bool ConcurrentStateObservation(unsigned seed) {
   using namespace futex2;
-  constexpr std::uint32_t kSteps = 32;
-  FutexWord32 ready_a{};
-  FutexWord32 ready_b{};
-  auto ref_a = MakeRef(ready_a);
-  auto ref_b = MakeRef(ready_b);
-  if (!ref_a || !ref_b) return false;
+  constexpr std::uint32_t kRounds = 16;
+  std::array<FutexWord32, 2> channels{};
+  FutexWord32 ack{};
+  auto ref0 = MakeRef(channels[0]);
+  auto ref1 = MakeRef(channels[1]);
+  auto ack_ref = MakeRef(ack);
+  if (!ref0 || !ref1 || !ack_ref) return false;
+  const std::array<FutexRef, 2> refs{*ref0, *ref1};
 
-  std::array<std::uint64_t, kSteps> published{};
-  std::atomic<std::uint32_t> tail{0};
+  // Part A: Verify WaitAny really enters the kernel and reports kTimedOut on unchanged words.
+  {
+    const std::array<abi::FutexWaitv, 2> idle{{
+        {.val = 0, .uaddr = refs[0].uaddr, .flags = refs[0].flags, .reserved = 0},
+        {.val = 0, .uaddr = refs[1].uaddr, .flags = refs[1].flags, .reserved = 0},
+    }};
+    const auto timed = WaitAny(idle, MonotonicAfterMs(5));
+    if (!timed || timed->outcome != WaitOutcome::kTimedOut) return false;
+  }
+
+  // Part B: Two-thread alternating WaitAny handoff using ONLY library futex words (no external
+  // atomic tail). Checks woken channel index, happens-before payload visibility under TSan, and
+  // proves both channels observe real kernel WaitOutcome::kWoken wakes.
+  std::array<std::uint64_t, 2> payloads{};
+  std::uint64_t reply_payload = 0;
   bool consumer_ok = true;
+  std::uint32_t woken_mask = 0;
 
   std::thread consumer([&] {
-    std::uint32_t seen = 0;
-    while (seen < kSteps) {
-      const std::uint32_t cur = tail.load(std::memory_order_acquire);
-      if (cur > seen) {
-        while (seen < cur) {
-          if (published[seen] != (static_cast<std::uint64_t>(seed) << 32U) + seen) {
-            consumer_ok = false;
-            return;
-          }
-          ++seen;
-        }
-        continue;
-      }
-      const std::uint32_t snap_a = LoadAcquire(ready_a);
-      const std::uint32_t snap_b = LoadAcquire(ready_b);
-      if (tail.load(std::memory_order_acquire) > seen) continue;
+    // Signal producer via library futex word once thread is running, before first WaitAny.
+    StoreRelease(ack, 1U);
+    if (!Wake(*ack_ref)) {
+      consumer_ok = false;
+      return;
+    }
+    std::array<std::uint32_t, 2> expected{0, 0};
+    for (std::uint32_t r = 0; r < kRounds; ++r) {
+      const std::uint32_t chan = r & 1U;
       const std::array<abi::FutexWaitv, 2> waiters{{
-          {.val = snap_a, .uaddr = ref_a->uaddr, .flags = ref_a->flags, .reserved = 0},
-          {.val = snap_b, .uaddr = ref_b->uaddr, .flags = ref_b->flags, .reserved = 0},
+          {.val = expected[0], .uaddr = refs[0].uaddr, .flags = refs[0].flags, .reserved = 0},
+          {.val = expected[1], .uaddr = refs[1].uaddr, .flags = refs[1].flags, .reserved = 0},
       }};
-      const auto res = WaitAny(waiters);
-      if (!res || (res->outcome != WaitOutcome::kWoken && res->outcome != WaitOutcome::kValueChanged &&
-                   res->outcome != WaitOutcome::kInterrupted)) {
+      WaitAnyOutcome res{};
+      for (;;) {
+        const auto wait_res = WaitAny(waiters, MonotonicAfterMs(5000));
+        if (!wait_res) {
+          consumer_ok = false;
+          return;
+        }
+        if (wait_res->outcome == WaitOutcome::kInterrupted) continue;
+        res = *wait_res;
+        break;
+      }
+      if (res.outcome == WaitOutcome::kWoken) {
+        if (res.index != chan) {
+          consumer_ok = false;
+          return;
+        }
+        woken_mask |= (1U << chan);
+      } else if (res.outcome != WaitOutcome::kValueChanged) {
+        consumer_ok = false;
+        return;
+      }
+      // After WaitAny returns, the expected channel word MUST already be published (no busy-spin).
+      const std::uint32_t want = expected[chan] + 1U;
+      if (LoadAcquire(channels[chan]) != want) {
+        consumer_ok = false;
+        return;
+      }
+      const std::uint64_t want_payload = (static_cast<std::uint64_t>(seed) << 32U) | (r * 131U + 7U);
+      if (payloads[chan] != want_payload) {
+        consumer_ok = false;
+        return;
+      }
+      expected[chan] = want;
+      reply_payload = want_payload ^ 0x5a5a5a5aULL;
+      StoreRelease(ack, r + 2U);
+      if (!Wake(*ack_ref)) {
         consumer_ok = false;
         return;
       }
@@ -302,19 +404,42 @@ bool ConcurrentStateObservation(unsigned seed) {
   });
 
   bool producer_ok = true;
-  for (std::uint32_t i = 0; i < kSteps; ++i) {
-    published[i] = (static_cast<std::uint64_t>(seed) << 32U) + i;
-    tail.store(i + 1, std::memory_order_release);
-    if ((i & 1U) == 0U) {
-      StoreRelease(ready_a, i + 1);
-      if (!Wake(*ref_a)) producer_ok = false;
-    } else {
-      StoreRelease(ready_b, i + 1);
-      if (!Wake(*ref_b)) producer_ok = false;
+  while (LoadAcquire(ack) != 1U) {
+    const auto ready = Wait(*ack_ref, 0U, MonotonicAfterMs(5000));
+    if (!ready ||
+        (*ready != WaitOutcome::kWoken && *ready != WaitOutcome::kValueChanged && *ready != WaitOutcome::kInterrupted)) {
+      producer_ok = false;
+      break;
+    }
+  }
+  std::array<std::uint32_t, 2> seq{0, 0};
+  for (std::uint32_t r = 0; producer_ok && r < kRounds; ++r) {
+    // Pause briefly on the first two rounds (one per channel) so consumer blocks in WaitAny.
+    if (r < 2U) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const std::uint32_t chan = r & 1U;
+    const std::uint64_t msg = (static_cast<std::uint64_t>(seed) << 32U) | (r * 131U + 7U);
+    payloads[chan] = msg;
+    seq[chan] += 1U;
+    StoreRelease(channels[chan], seq[chan]);
+    if (!Wake(refs[chan])) {
+      producer_ok = false;
+      break;
+    }
+    const std::uint32_t want_ack = r + 2U;
+    while (LoadAcquire(ack) != want_ack) {
+      const auto w = Wait(*ack_ref, r + 1U, MonotonicAfterMs(5000));
+      if (!w || (*w != WaitOutcome::kWoken && *w != WaitOutcome::kValueChanged && *w != WaitOutcome::kInterrupted)) {
+        producer_ok = false;
+        break;
+      }
+    }
+    if (!producer_ok || reply_payload != (msg ^ 0x5a5a5a5aULL)) {
+      producer_ok = false;
+      break;
     }
   }
   consumer.join();
-  return producer_ok && consumer_ok;
+  return producer_ok && consumer_ok && woken_mask == 3U;
 }
 }  // namespace
 

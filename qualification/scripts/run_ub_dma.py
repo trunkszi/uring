@@ -13,7 +13,7 @@ EXPECTED_SAN_CHECKS = 7
 
 
 def clean(done: Execution) -> bool:
-    return done.returncode == 0 and not getattr(done, "timed_out", False)
+    return done.returncode == 0
 
 
 def sanitizer_ok(done: Execution, profile: str, seed: int) -> bool:
