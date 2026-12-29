@@ -43,6 +43,16 @@ constexpr std::size_t kCycleKey = 0;
 constexpr std::size_t kBranchMissKey = 2;
 using Counts = std::array<double, kMaximumEvents>;
 
+constexpr bool OwnedCounters(std::uint64_t running, std::uint64_t enabled) noexcept {
+  return enabled != 0 && static_cast<double>(running) >= kMinimumActiveRatio * static_cast<double>(enabled);
+}
+constexpr ExitCode JudgeBranchMisses(double misses, double operations) noexcept {
+  return misses / operations <= kMaximumBranchMissesPerOp ? ExitCode::kPassed : ExitCode::kFailed;
+}
+// The limits are pinned here, so loosening one stops the runner from compiling.
+static_assert(OwnedCounters(1000, 1000) && OwnedCounters(990, 1000) && !OwnedCounters(989, 1000) && !OwnedCounters(0, 0));
+static_assert(JudgeBranchMisses(1000, 200'000) == ExitCode::kPassed && JudgeBranchMisses(1001, 200'000) == ExitCode::kFailed);
+
 struct Failure {
   ExitCode code;
   const char* step;
@@ -105,9 +115,9 @@ std::expected<Counts, Failure> Measure(const Workload& workload, std::uint64_t i
     std::array<std::uint64_t, kMaximumEvents> values;
   } sample{};
   const auto bytes = ::read(leader, &sample, sizeof(sample));
-  if (bytes <= 0 || sample.count != events.size() || sample.enabled == 0)
+  if (bytes <= 0 || sample.count != events.size())
     return std::unexpected(Failure{ExitCode::kUnavailable, "PMU group was not scheduled", bytes < 0 ? errno : EBUSY});
-  if (static_cast<double>(sample.running) < kMinimumActiveRatio * static_cast<double>(sample.enabled) || sample.values[0] == 0)
+  if (!OwnedCounters(sample.running, sample.enabled) || sample.values[0] == 0)
     return std::unexpected(Failure{ExitCode::kUnavailable, "PMU group ran for less than 99% of the measurement", EBUSY});
   Counts counts{};
   for (std::size_t index = 0; index < events.size(); ++index) counts[index] = static_cast<double>(sample.values[index]);
@@ -181,7 +191,7 @@ ExitCode RunPmuGate(const Selection& selection, std::uint64_t iterations, int co
     } else {
       std::printf(" %8s %8s %8s %8s\n", "n/a", "n/a", "n/a", "n/a");
     }
-    if (misses / operations > kMaximumBranchMissesPerOp) {
+    if (JudgeBranchMisses(misses, operations) != ExitCode::kPassed) {
       std::fprintf(stderr, "pmu-gate: %s: branch misses/op %.6f exceed %.3f\n", workload->probe.data(), misses / operations,
                    kMaximumBranchMissesPerOp);
       verdict = ExitCode::kFailed;

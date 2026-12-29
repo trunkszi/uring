@@ -92,7 +92,7 @@ std::optional<Counts> ParseStats(std::string_view stats, std::string_view probe)
   return counts;
 }
 
-Counts Difference(const Counts& high, const Counts& low) noexcept {
+constexpr Counts Difference(const Counts& high, const Counts& low) noexcept {
   Counts delta{};
   for (std::size_t index = 0; index < kCounters; ++index) delta[index] = high[index] - low[index];
   return delta;
@@ -163,37 +163,111 @@ std::optional<Counts> Collect(const std::filesystem::path& output, const Workloa
   return stats ? ParseStats(*stats, workload.probe) : std::nullopt;
 }
 
-ExitCode Evaluate(const Workload& workload, const Profile& profile,
-                  const std::array<Counts, kPoints.size()>& samples) noexcept {
+using Samples = std::array<Counts, kPoints.size()>;
+
+struct Metrics {
+  bool advanced;
+  double cycles_per_op;
+  double drift;
+  double misses_per_op;
+  double violations;
+  double retiring;
+  double speculation;
+  double frontend;
+  double attributed;
+};
+
+constexpr Metrics Reduce(const Samples& samples, double slot_width) noexcept {
   const auto first = Difference(samples[1], samples[0]);
   const auto second = Difference(samples[2], samples[1]);
-  const double first_slope = first[kCycles] / static_cast<double>(kPoints[1].iterations - kPoints[0].iterations);
+  if (first[kCycles] <= 0 || second[kCycles] <= 0 || first[kOps] <= 0 || second[kOps] <= 0) return {};
   const double operations = static_cast<double>(kPoints[2].iterations - kPoints[1].iterations);
+  const double first_slope = first[kCycles] / static_cast<double>(kPoints[1].iterations - kPoints[0].iterations);
   const double slope = second[kCycles] / operations;
-  const double drift = first_slope > 0 ? std::abs(slope - first_slope) / first_slope : 1.0;
-  const double misses = std::max(first[kBranchMisses], second[kBranchMisses]) / operations;
-  const double violations = std::max(first[kOrderViolations], second[kOrderViolations]);
-  const double slots = profile.slot_width * second[kCycles];
-  const double retiring = second[kOps] / slots;
-  const double speculation =
-      (std::max(0.0, second[kRenamed] - second[kOps]) + profile.slot_width * second[kRenameSquash]) / slots;
-  const double frontend = profile.slot_width * second[kRenameIdle] / slots;
-  const double attributed = retiring + speculation + frontend;
-  std::printf("%-32s %9.3f %7.2f %10.6f %8.0f %8.2f %8.2f %8.2f %8.2f\n", workload.probe.data(), slope, drift * 100, misses,
-              violations, retiring * 100, speculation * 100, frontend * 100, std::max(0.0, 1.0 - attributed) * 100);
+  const double slots = slot_width * second[kCycles];
+  Metrics metrics{};
+  metrics.advanced = true;
+  metrics.cycles_per_op = slope;
+  metrics.drift = std::max(slope - first_slope, first_slope - slope) / first_slope;
+  metrics.misses_per_op = std::max(first[kBranchMisses], second[kBranchMisses]) / operations;
+  metrics.violations = std::max(first[kOrderViolations], second[kOrderViolations]);
+  metrics.retiring = second[kOps] / slots;
+  metrics.speculation = (std::max(0.0, second[kRenamed] - second[kOps]) + slot_width * second[kRenameSquash]) / slots;
+  metrics.frontend = slot_width * second[kRenameIdle] / slots;
+  metrics.attributed = metrics.retiring + metrics.speculation + metrics.frontend;
+  return metrics;
+}
 
-  auto verdict = ExitCode::kPassed;
-  const auto require = [&](bool condition, const char* gate) noexcept {
-    if (condition) return;
-    std::fprintf(stderr, "gem5-gate: %s: %s\n", workload.probe.data(), gate);
-    verdict = ExitCode::kFailed;
-  };
-  require(first[kCycles] > 0 && second[kCycles] > 0 && first[kOps] > 0 && second[kOps] > 0, "counters did not advance");
-  require(drift <= kMaximumSlopeDrift, "adjacent cycles/op slopes differ by more than 5%");
-  require(violations <= 0, "memory order violations in the differenced interval");
-  require(misses <= kMaximumBranchMissesPerOp, "branch mispredicts/op exceed 0.005");
-  require(attributed <= kMaximumSlotSum, "retiring, bad speculation and frontend slots exceed 105%");
-  return verdict;
+struct Requirement {
+  bool (*holds)(const Metrics& metrics) noexcept;
+  const char* failure;
+};
+constexpr std::array kRequirements{
+    Requirement{[](const Metrics& metrics) noexcept { return metrics.advanced; }, "counters did not advance"},
+    Requirement{[](const Metrics& metrics) noexcept { return metrics.drift <= kMaximumSlopeDrift; },
+                "adjacent cycles/op slopes differ by more than 5%"},
+    Requirement{[](const Metrics& metrics) noexcept { return metrics.violations <= 0; },
+                "memory order violations in the differenced interval"},
+    Requirement{[](const Metrics& metrics) noexcept { return metrics.misses_per_op <= kMaximumBranchMissesPerOp; },
+                "branch mispredicts/op exceed 0.005"},
+    Requirement{[](const Metrics& metrics) noexcept { return metrics.attributed <= kMaximumSlotSum; },
+                "retiring, bad speculation and frontend slots exceed 105%"},
+};
+
+constexpr ExitCode Judge(const Metrics& metrics) noexcept {
+  for (const auto& requirement : kRequirements)
+    if (!requirement.holds(metrics)) return ExitCode::kFailed;
+  return ExitCode::kPassed;
+}
+
+// The limits are pinned here, so loosening one or dropping a requirement stops the runner from compiling.
+namespace contract {
+constexpr double kWidth = 8;
+
+// 20 cycles and 40 micro-ops per operation, with one counter's two interval deltas replaced.
+constexpr Samples Perturb(Counter counter, double first, double second) noexcept {
+  Samples samples{};
+  samples[0].fill(1000);
+  samples[1] = samples[0];
+  samples[1][kCycles] += 40960;
+  samples[1][kOps] += 81920;
+  samples[1][kRenamed] += 81920;
+  samples[1][counter] = samples[0][counter] + first;
+  samples[2] = samples[1];
+  samples[2][kCycles] += 40960;
+  samples[2][kOps] += 81920;
+  samples[2][kRenamed] += 81920;
+  samples[2][counter] = samples[1][counter] + second;
+  return samples;
+}
+constexpr bool Passes(Counter counter, double first, double second) noexcept {
+  return Judge(Reduce(Perturb(counter, first, second), kWidth)) == ExitCode::kPassed;
+}
+constexpr bool PassesWith(double Metrics::* metric, double value) noexcept {
+  auto metrics = Reduce(Perturb(kCycles, 40960, 40960), kWidth);
+  metrics.*metric = value;
+  return Judge(metrics) == ExitCode::kPassed;
+}
+
+static_assert(Passes(kCycles, 40960, 40960) && !Passes(kCycles, 0, 40960) && !Passes(kOps, 81920, 0));
+static_assert(Passes(kCycles, 40960, 43008) && !Passes(kCycles, 40960, 43050) && !Passes(kCycles, 40960, 38870));
+static_assert(PassesWith(&Metrics::drift, 0.05) && !PassesWith(&Metrics::drift, 0.0501));
+static_assert(Passes(kOrderViolations, 0, 0) && !Passes(kOrderViolations, 1, 0) && !Passes(kOrderViolations, 0, 1));
+static_assert(Passes(kBranchMisses, 10, 10) && !Passes(kBranchMisses, 11, 0) && !Passes(kBranchMisses, 0, 11));
+static_assert(PassesWith(&Metrics::misses_per_op, 0.005) && !PassesWith(&Metrics::misses_per_op, 0.00501));
+static_assert(Passes(kRenameIdle, 0, 32000) && !Passes(kRenameIdle, 0, 33000) && !Passes(kRenameSquash, 0, 33000) &&
+              !Passes(kRenamed, 81920, 347000));
+static_assert(PassesWith(&Metrics::attributed, 1.05) && !PassesWith(&Metrics::attributed, 1.0501));
+}  // namespace contract
+
+ExitCode Evaluate(const Workload& workload, const Profile& profile, const Samples& samples) noexcept {
+  const auto metrics = Reduce(samples, profile.slot_width);
+  std::printf("%-32s %9.3f %7.2f %10.6f %8.0f %8.2f %8.2f %8.2f %8.2f\n", workload.probe.data(), metrics.cycles_per_op,
+              metrics.drift * 100, metrics.misses_per_op, metrics.violations, metrics.retiring * 100, metrics.speculation * 100,
+              metrics.frontend * 100, std::max(0.0, 1.0 - metrics.attributed) * 100);
+  for (const auto& requirement : kRequirements)
+    if (!requirement.holds(metrics)) std::fprintf(stderr, "gem5-gate: %s: %s\n", workload.probe.data(), requirement.failure);
+  return Judge(metrics);
 }
 
 ExitCode Verify(const Workload& workload, const Profile& profile, const char* simulator,
@@ -225,7 +299,7 @@ ExitCode Verify(const Workload& workload, const Profile& profile, const char* si
   if (!started) return ExitCode::kUnavailable;
   if (!completed) return ExitCode::kFailed;
 
-  std::array<Counts, kPoints.size()> samples{};
+  Samples samples{};
   for (std::size_t index = 0; index < kPoints.size(); ++index) {
     const auto counts = Collect(outputs[index], workload, kPoints[index]);
     if (!counts) return ExitCode::kFailed;

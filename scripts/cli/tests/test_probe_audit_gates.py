@@ -160,6 +160,45 @@ def test_gcc_baseline_excludes_clang(monkeypatch, tmp_path, compiler, gcc):
     assert audit.call_args.kwargs == {"gcc": gcc}
 
 
+@pytest.mark.parametrize("transfer", ("jmp", "call"))
+@pytest.mark.parametrize(
+    ("probe", "defect", "diagnostic"),
+    (
+        ("proactor_sqe_encode_probe", "je 0x8", "branch-free.*via helper"),
+        ("buffer_ring_lease_probe", "movabs rax, 0x100000000", "low-flag.*via helper"),
+    ),
+)
+def test_outlined_defect_is_rejected(transfer, probe, defect, diagnostic):
+    # The defect sits two transfers away, and every symbol the walk crosses is in the object.
+    functions = {
+        probe: [f"{transfer} middle", "ret"],
+        "middle": [f"{transfer} 0x40 <helper>", "ret"],
+        "helper": ["mov eax, edi", "ret"],
+    }
+    probe_audit.audit_instructions(functions, mock.Mock(), "probe.o")
+    functions["helper"].insert(0, defect)
+    with pytest.raises(RuntimeError, match=diagnostic):
+        probe_audit.audit_instructions(functions, mock.Mock(), "probe.o")
+
+
+@pytest.mark.parametrize(
+    "transfer", ("jmp external", "call external", "jmp rax", "call qword ptr [rax]")
+)
+def test_unseen_callee_is_rejected(transfer):
+    functions = {"proactor_sqe_encode_probe": [transfer, "ret"]}
+    with pytest.raises(RuntimeError, match="cannot inspect"):
+        probe_audit.audit_instructions(functions, mock.Mock(), "probe.o")
+
+
+def test_cold_callee_is_exempt():
+    panic = "_ZN5uring3sys5PanicEPKc"
+    functions = {
+        "buffer_ring_lease_probe": [f"call {panic}", "ret"],
+        panic: ["movabs rax, 0x100000000", "ret"],
+    }
+    probe_audit.audit_instructions(functions, mock.Mock(), "probe.o")
+
+
 def test_mca_reports_dominant_bottleneck():
     report = (
         "Cycles with backend pressure increase [ 90.62% ]\n"
