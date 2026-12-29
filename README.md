@@ -66,10 +66,19 @@ int main() {
 ```
 
 `Build()` returns `Result<Proactor>` (`std::expected<Proactor, UringErrorCode>`);
-operation and loop methods use `Result<T>` with `UringErrorCode`. `BuildScripted()` provides a
-bounded deterministic backend for tests (choose `Entries(8)` or another supported
-size up to 64). `SingleDispatcher`, `StaticDispatcher`, and `DynamicDispatcher`
-provide single-subsystem, compile-time multi-subsystem, and runtime plugin routing.
+operation and loop methods use `Result<T>` with `UringErrorCode`.
+`SingleDispatcher`, `StaticDispatcher`, and `DynamicDispatcher` provide
+single-subsystem, compile-time multi-subsystem, and runtime plugin routing.
+
+`BuildScripted()` provides a bounded deterministic backend for tests. It defaults
+to 32 SQ and 64 CQ entries and accepts power-of-two sizes up to 64. The CQ
+defaults to twice the SQ, so `Entries(64)` also needs `CqEntries(64)`. Its
+`ScriptedRing` reports `Fd() == -1` and `IsKernelBacked() == false`.
+
+To adopt an existing `KernelRing`, call
+`Proactor::CreateFromBackend(std::move(ring))`. It returns `Result<Proactor>`,
+takes the mode and geometry from the ring, and reports `kBadRing` when the ring
+has no usable descriptor.
 
 ## Four execution modes
 
@@ -96,7 +105,7 @@ O_DIRECT-capable device/filesystem with polling support.
 
 | Verb | Behavior |
 | --- | --- |
-| `Submit()` | Replay deferred work and publish/submit; returns newly published SQEs. |
+| `Submit()` | Queue pending cancellations, replay deferred work, and submit; returns SQEs accepted by the kernel, or published SQEs under SQPOLL. |
 | `PollCompletions(dispatcher)` | Harvest one bounded batch; flush flagged kernel task-work/overflow without submitting pending application SQEs. |
 | `WaitCompletions(minimum, timeout, dispatcher)` | EventDriven submit/wait/harvest; minimum must fit the dispatch batch and CQ. |
 | `Tick(dispatcher)` | Nonblocking submit/poll/harvest; an idle pass makes no syscall or SQ-tail store. |
@@ -104,10 +113,12 @@ O_DIRECT-capable device/filesystem with polling support.
 
 Busy-poll modes reject blocking waits with `kBusy`; `(0, std::nullopt)` delegates
 to `Tick`. Shutdown resets its stall deadline on harvested completions, defaulting
-to 320 ms for EventDriven/SqPoll and 5 seconds for storage polling. EventDriven
-idle drain waits use slices of at most 10 ms. A timeout leaves ownership pending:
-keep borrowed storage alive, continue draining, and use pool quarantine/stall
-retention rather than recycling buffers still accessible by the kernel.
+to 320 ms for EventDriven/SqPoll and 5 seconds for storage polling.
+`ShutdownWith` also accepts a per-call stall budget and a step limit; exhausting
+either returns `kTimedOut`. EventDriven idle drain waits use slices of at most
+10 ms. A timeout leaves ownership pending: keep borrowed storage alive, continue
+draining, and use pool quarantine/stall retention rather than recycling buffers
+still accessible by the kernel.
 
 ## Reflected payloads and routes
 
@@ -133,15 +144,22 @@ slot/member/subsystem/generation encoding; keep payloads in caller-owned state.
 
 - `FixedFileTable` allocates direct-descriptor slots. Use `ResourceRegistry` as
   the ring-global partition authority when several subsystems register resources.
+  Registration turns off automatic slot allocation by the kernel; call
+  `ConfigureKernelAllocRange` to give the kernel a nonempty range.
 - `ProvidedBufferRing` gives selected receive buffers as move-only `BufferLease`.
   Hold a lease through any send that borrows its bytes. Incremental slices recycle
   only after the final kernel slice and all outstanding leases are released.
+  Release every lease before destroying the ring: destruction unregisters it from
+  the kernel and panics if a lease is still live. `AcquireBundleLease` rejects
+  incremental rings with `kInvalid`.
 - `FixedBufferPool::Create(ring, count, length)` owns aligned registered memory.
   `Checkout()` returns a generation-checked handle; `DirectFile::PrepareReadFixed`
   / `PrepareWriteFixed` validates alignment and marks it in flight. Call
   `CompleteInFlight` after the original terminal completion. It reserves the
   ring's complete fixed-buffer table and cannot share that registration with
-  another buffer-table owner. Failed admission must also undo buffer tracking.
+  another buffer-table owner. If `Arm` fails, call `CancelInFlight` to return the
+  buffer to the checked-out state. Destroying a pool with pending I/O never blocks
+  on unregistration; the mapping and ring reference are retained instead.
 - `DirectFile::Open(path, DirectAccess::kReadWrite)` requires O_DIRECT;
   `SupportsPolledIo()` queries device polling support before choosing IOPOLL.
 - `CompletionSocketIo` owns generation-tagged sockets, selected receives, and
@@ -153,8 +171,13 @@ slot/member/subsystem/generation encoding; keep payloads in caller-owned state.
   | --- | --- |
   | `Send` | `kSent`, `kFailed`, or `kCancelled`. The fixed send slot is released on that event. `Send` does not emit `kSendReleased`. |
   | `SendZeroCopy` | `kSent` on the primary CQE, then `kSendReleased` after both the primary CQE and `IORING_CQE_F_NOTIF` arrive. A failed or cancelled primary without `IORING_CQE_F_MORE` ends at `kFailed` or `kCancelled`. |
-  | `CloseSocket` | `kClosed` after outstanding operations drain. |
+  | `CloseSocket` | `kClosed` once the descriptor is closed, or `kFailed` if the close operation reports an error. |
   | Connect | `CompletionSocketIo` has no connect operation and does not emit `kConnected`. |
+
+  On an idle socket, `CloseSocket` arms the close and returns its token. With
+  operations in flight it cancels them, returns `kNullToken`, and arms the close
+  after the last one finishes. Keep the Proactor alive until then. If a
+  cancellation fails, the error is returned and the socket keeps draining.
 
 ## Kernel coverage
 
@@ -171,7 +194,14 @@ tier. Descriptor availability does not imply hardware/kernel feature support.
 `futex2::sync` supports U32 and writable NUMA words, shared scope by default,
 MONOTONIC/REALTIME deadlines, NUMA/MPOL flags, and explicit value-change/time-out
 outcomes. For example, `futex2::Wait(futex2::MakeRef(word), expected)` requires
-unwrapping the checked reference factory result first.
+unwrapping the checked reference factory result first. `IsolatedFutexWord32` and
+`IsolatedFutexNumaWord32` place a word in its own 128-byte aligned block to avoid
+false sharing.
+
+Repeating timers and device commands use `ops::PrepareTimeoutMultishot`,
+`ops::PrepareUringCmdMultishot`, and `ops::PrepareUringCmd128Multishot`. The
+command forms select buffers from a provided-buffer group. Setting a multishot
+flag on the one-shot forms makes `Arm` and `ArmChain` return `kInvalid`.
 
 ## Build, test, and examples
 
@@ -179,8 +209,9 @@ CMake 4.0 or newer and reflection-enabled Clang/GCC are required.
 The presets configure the compiler toolchain, vcpkg manifest dependencies,
 overlay ports and a separate installed-package tree for each build.
 `uarch` is required through `find_package(uarch CONFIG REQUIRED)`;
-no sibling source checkout is needed. Presets cover clang/gcc × glibc/musl ×
-release/debug/asan-ubsan. Builds use `-fno-exceptions -fno-rtti` and warnings as errors.
+no sibling source checkout is needed. Release and debug presets cover
+clang/gcc × glibc/musl; `asan-ubsan` presets cover clang/gcc on glibc only.
+Builds use `-fno-exceptions -fno-rtti` and warnings as errors.
 
 ```sh
 cmake --preset clang-glibc-release
@@ -210,11 +241,17 @@ target.
 uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
 ```
 
-Routine CI builds the Clang glibc and GCC musl Debug presets and runs core
-tests on Clang. Documentation-only and CLI-only pull requests use lightweight
-checks. Weekly runs and manual runs with `full_suite` enabled add the full
-Debug matrix, ASan/UBSan, native probe verification, clang-tidy, and installed
-package consumer checks.
+Routine CI builds the Clang glibc and GCC musl Debug presets, runs core tests on
+Clang, and runs Tier 1 verification on both toolchains with
+`./do verify all --preset <toolchain>-debug --all`. Documentation-only and
+CLI-only pull requests use lightweight checks, but changes to the audit scripts
+still run the native jobs. Weekly runs and manual runs with `full_suite` enabled
+extend the build, tests, and Tier 1 to the full Debug matrix and add ASan/UBSan,
+clang-tidy, and installed package consumer checks.
+
+Jobs use GitHub-hosted runners by default. To move them to self-hosted runners,
+set the `CI_RUNNER` repository variable to a JSON label list such as
+`["self-hosted","Linux","X64","uring"]`.
 
 | Runnable executable (`build/<preset>/`) | Demonstrates |
 | --- | --- |
@@ -227,6 +264,26 @@ All four examples are CTest tests with bounded timeouts. Polling setup failures
 caused by unavailable permissions/kernel support are printed explicitly by the
 modes example; storage transfers use EventDriven when the device lacks polling.
 The O_DIRECT transfer step explicitly skips filesystems that do not support it.
-Tier 1 verification audits ABI, instruction shape, and per-symbol LLVM MCA
-budgets on three CPU models. Hardware PMU and gem5 Tier 2 gates require their
-external runners and fail when unavailable; static checks do not certify them.
+
+### Microarchitecture verification
+
+Tier 1 statically audits the probe objects: LLVM IR signatures and arithmetic
+(Clang builds only), register-only ABI, machine-code shape including integer
+division, hot and cold section placement, and per-symbol LLVM MCA budgets on
+three CPU models.
+
+Tier 2 runs the native `uring_verify` tool, which replays hot paths and compares
+their checksums with independently computed values:
+
+```sh
+./do verify gem5 -t uring_verify --preset clang-glibc-debug
+./do verify pmu -t uring_verify --preset clang-glibc-debug
+```
+
+- `gem5` runs `gem5.opt` from `UARCH_GEM5_BIN` or `PATH` at three iteration
+  counts and checks cycle linearity, memory-order violations, and branch
+  mispredictions. It uses a parametric core model, not vendor silicon.
+- `pmu` pins one core and reads hardware counters through `perf_event_open`.
+
+Both gates fail when the simulator or the counters are unavailable. Static checks
+do not certify Tier 2 results.
