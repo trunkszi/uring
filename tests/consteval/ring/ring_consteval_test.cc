@@ -1,10 +1,27 @@
 #include <array>
+#include <uring/ops/uring_cmd.hpp>
 #include <uring/ring/completion_queue.hpp>
 #include <uring/ring/ring.hpp>
 #include <uring/ring/ring_geometry.hpp>
 #include <uring/ring/submission_queue.hpp>
 
 namespace {
+template <unsigned Width>
+consteval bool EncodeWide() {
+  uring::ring::ScriptedRing ring{4, 8, uring::ring::RingMode::kMixed64_128_16_32};
+  using Member = std::conditional_t<Width == 2, uring::ring::OneShot128Op, uring::ring::OneShot64Op>;
+  constexpr auto token = uring::MakeToken(1, 0, 1, 1);
+  auto chain = ring.Sq().TryReserveChain<Member, uring::ring::OneShot64Op>(token);
+  if (!chain) return false;
+  std::array<std::byte, 80> bytes{};
+  bytes.back() = std::byte{0x5a};
+  chain->template Emplace<0>(uring::ops::PrepareUringCmd128(1, 2, bytes));
+  return ring.Sq().SlotAt(0).user_data == token.raw() && (ring.Sq().SlotAt(0).flags & uring::abi::kSqeIoLink) != 0 &&
+         ring.Sq().SlotAt(1).extra == 0x5a00000000000000ULL;
+}
+template <unsigned Width>
+concept FitsWide = requires { typename std::bool_constant<EncodeWide<Width>()>; };
+static_assert(!FitsWide<1> && EncodeWide<2>());
 
 using uring::Completion;
 using uring::kNullToken;

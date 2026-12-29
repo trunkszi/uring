@@ -5,8 +5,11 @@
 #include <optional>
 #include <span>
 #include <uring/core/op_header.hpp>
+#include <uring/sys/syscall.hpp>
 
 namespace uring {
+template <class, unsigned, unsigned>
+class BasicProactor;
 template <class Payload, unsigned Log>
 class OperationSlab {
   static_assert(Log >= 1 && Log <= 22, "slab Log must fit the token slot field");
@@ -92,30 +95,51 @@ class OperationSlab {
     return true;
   }
   [[nodiscard]] constexpr bool Complete(UserDataToken token, CqeClass event) noexcept {
-    if (!Contains(token) || static_cast<unsigned>(event) > 2) return false;
+    return CompleteIf(token, event, [](const Payload&) { return true; });
+  }
+
+ private:
+  template <class, unsigned, unsigned>
+  friend class BasicProactor;
+  template <class Accept>
+  [[nodiscard]] constexpr bool CompleteIf(UserDataToken token, CqeClass event, Accept accept) noexcept {
+    if (!Contains(token) || static_cast<unsigned>(event) > 2 || !accept(payloads_[Slot(token)])) return false;
     const auto slot = Slot(token);
     auto& h = headers_.value[slot];
     if ((State(h) != OpState::kArmed && State(h) != OpState::kAwaitNotif) || DispatchPins(h) == kMaxDispatchPins) return false;
     if (event == CqeClass::kNotification && Kind(h) != OpKind::kZeroCopy && Kind(h) != OpKind::kChain) return false;
+    if (Kind(h) == OpKind::kOneShot && event != CqeClass::kTerminal) return false;
+    if (Kind(h) == OpKind::kZeroCopy && (event == CqeClass::kNotification ? h.template get<^^OpHeaderSpec::notif_done>()
+                                                                          : h.template get<^^OpHeaderSpec::primary_done>()))
+      return false;
     if (Kind(h) == OpKind::kChain) {
       const auto bit = static_cast<std::uint8_t>(1U << Member(token));
       const auto terminal = h.template get<^^OpHeaderSpec::member_terminal_seen>();
       const auto more = h.template get<^^OpHeaderSpec::member_more_seen>();
       const auto notif = h.template get<^^OpHeaderSpec::member_notif_seen>();
-      if (event == CqeClass::kNotification) {
-        if ((notif & bit) != 0 || ((terminal & bit) != 0 && (more & bit) == 0)) return false;
-      } else if ((terminal & bit) != 0)
-        return false;
+      if ((terminal & bit) != 0 || ((event == CqeClass::kNotification ? notif : more) & bit) != 0) return false;
     }
     h = Advance(Pin(h), event, Member(token));
     return true;
   }
-  [[nodiscard]] constexpr bool FinishDispatch(UserDataToken token) noexcept {
-    if (!Contains(token)) return false;
-    auto& h = headers_.value[Slot(token)];
-    if (DispatchPins(h) == 0) return false;
+
+  // A dispatch pin prevents reuse until the last callback in the batch returns.
+  [[nodiscard]] constexpr OpState ReleasePin(std::uint32_t slot) noexcept {
+    auto& h = headers_.value[slot];
+    if (DispatchPins(h) == 0) sys::Panic("dispatch pin mismatch");
     h = Unpin(h);
-    Recycle(Slot(token));
+    Recycle(slot);
+    return State(h);
+  }
+  constexpr void Prefetch(UserDataToken token) const noexcept {
+    auto slot = Slot(token);
+    if (slot < kCapacity) uarch::mem::prefetch_read<uarch::mem::L1>(headers_.value[slot]);
+  }
+
+ public:
+  [[nodiscard]] constexpr bool FinishDispatch(UserDataToken token) noexcept {
+    if (!Contains(token) || DispatchPins(headers_.value[Slot(token)]) == 0) return false;
+    static_cast<void>(ReleasePin(Slot(token)));
     return true;
   }
   [[nodiscard]] constexpr bool RequestCancel(UserDataToken token) noexcept {

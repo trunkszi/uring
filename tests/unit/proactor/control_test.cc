@@ -56,7 +56,7 @@ int ControlAdmissionAndDetach() {
   if (!engine.EnqueueControl(1, detach) || engine.EnqueueControl(1, detach).error() != UringErrorCode::kBusy) return 42;
   if (!engine.Tick(dispatcher)) return 43;
   auto armed = engine.Arm(7, ops::PrepareNop());
-  if (!armed || !engine.Tick(dispatcher) || !engine.Shutdown()) return 44;
+  if (armed || armed.error() != UringErrorCode::kShuttingDown || !engine.Tick(dispatcher) || !engine.Shutdown()) return 44;
   ScriptedProactor dynamic_engine{std::in_place, 8U, 16U};
   DynamicDispatcher dynamic;
   if (!dynamic.Register(Describe(sink))) return 45;
@@ -87,7 +87,34 @@ int IoPollDetach() {
   return cancelled == 1 ? 0 : 55;
 }
 
+int CancelBeforeEnter() {
+  for (bool submit : {false, true}) {
+    ScriptedProactor engine{std::in_place, 8U, 16U};
+    engine.Backend().SetAutoCompleteNops(false);
+    auto token = engine.Arm(7, ops::PrepareNop());
+    auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+    if (!token || !engine.Cancel(*token)) return 60;
+    if (submit ? !engine.Submit() : !engine.Drive(DriveMode::kWait, sink)) return 61;
+    bool sent = engine.Backend().Sq().SharedTail() == 2 && engine.Backend().Sq().SlotAt(1).addr() == token->raw();
+    engine.Backend().ScriptCqe(*token, -125);
+    engine.Backend().ScriptCqe(engine.InternalCancelToken(), 0);
+    if (!engine.Tick(sink) || !engine.Shutdown() || !sent) return 62;
+  }
+  return 0;
+}
+int ControlBatch() {
+  ScriptedProactor engine{std::in_place, 8U, 16U};
+  auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+  if (!engine.EnqueueControl(1, {{kNullToken, engine.Instance()}, 0, ControlKind::kSyncCancel, 0}) ||
+      !engine.EnqueueControl(2, {{kNullToken, engine.Instance()}, 16, ControlKind::kResize, 0}))
+    return 63;
+  auto failed = engine.Tick(sink);
+  if (failed || failed.error() != UringErrorCode::kInvalidToken || engine.Backend().Sq().RingEntries() != 16) return 64;
+  return 0;
+}
 int main() {
+  if (auto result = ControlBatch()) return result;
+  if (auto result = CancelBeforeEnter()) return result;
   if (auto result = ControlAdmissionAndDetach()) return result;
   if (auto result = IoPollDetach()) return result;
   if (auto result = DeferredCancellationTerminals()) return result;

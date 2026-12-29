@@ -129,6 +129,8 @@ class DynamicDispatcher {
     bool had_unrouted = false;
     while (!deliveries.empty()) {
       const auto id = Subsystem(deliveries.front().completion.token);
+      if (deliveries.size() > 2)
+        uarch::mem::prefetch_read<uarch::mem::L1>(delegates_[Subsystem(deliveries[2].completion.token)]);
       const auto delegate = delegates_[id];
       std::size_t count = 1;
       while (count < deliveries.size() && Subsystem(deliveries[count].completion.token) == id) ++count;

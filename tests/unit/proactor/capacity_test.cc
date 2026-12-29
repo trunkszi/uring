@@ -97,8 +97,9 @@ int DeferredWideChain() {
   auto chain = engine.ArmChain(1, ops::PrepareUringCmd128(-1, 123, bytes), ops::PrepareNop());
   if (!chain || engine.DeferredCount() != 1) return 41;
   if (!engine.Drive(DriveMode::kPoll, dispatcher) || engine.DeferredCount() != 0) return 42;
-  const auto* encoded = reinterpret_cast<const abi::FlatSqe128*>(&engine.Backend().Sq().SlotAt(4));
-  if (engine.Backend().Sq().SlotAt(3).user_data != 0 || !std::equal(bytes.begin(), bytes.end(), encoded->command().begin()))
+  abi::FlatSqe128 encoded{.sqe = engine.Backend().Sq().SlotAt(4)};
+  std::memcpy(encoded.extension, &engine.Backend().Sq().SlotAt(5), 64);
+  if (engine.Backend().Sq().SlotAt(3).user_data != 0 || !std::equal(bytes.begin(), bytes.end(), encoded.command().begin()))
     return 43;
   std::array<UserDataToken, 3> queued{};
   for (auto& token : queued) {

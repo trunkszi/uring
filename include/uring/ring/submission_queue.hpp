@@ -3,8 +3,12 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <new>
+#include <optional>
 #include <span>
 #include <uring/abi/uapi_io_uring.hpp>
 #include <uring/core/op_header.hpp>
@@ -122,6 +126,14 @@ struct ChainShape {
   }
 };
 
+struct Sqe128Slot {
+  abi::FlatSqe& sqe;
+  abi::FlatSqe& extension;
+  constexpr void Store(const abi::FlatSqe128& image) const noexcept {
+    sqe = image.sqe;
+    extension = std::bit_cast<abi::FlatSqe>(image.extension);
+  }
+};
 template <std::size_t MemberCount>
 struct ChainReservation {
   bool prefix_padded{};
@@ -142,24 +154,25 @@ struct ChainReservation {
     return sqes[index] + 1;
   }
 
-  [[nodiscard]] abi::FlatSqe128* Member128(std::size_t index) const noexcept {
-    if (index >= MemberCount || member_slots[index] != 2U || sqes[index] == nullptr) {
-      return nullptr;
-    }
-    return reinterpret_cast<abi::FlatSqe128*>(sqes[index]);
+  [[nodiscard]] constexpr std::optional<Sqe128Slot> Member128(std::size_t index) const noexcept {
+    auto* second = Member128SecondSlot(index);
+    if (!second) return std::nullopt;
+    return Sqe128Slot{*sqes[index], *second};
   }
 
   template <std::size_t Index, class Op>
     requires(Index < MemberCount)
   constexpr void Emplace(const Op& op) const noexcept {
     auto* slot = sqes[Index];
-    if (slot == nullptr) return;
+    if (slot == nullptr || member_slots[Index] != Op::kSqeSlots) sys::Panic("chain member width mismatch");
     const auto saved_link = static_cast<std::uint8_t>(slot->flags & (abi::kSqeIoLink | abi::kSqeIoHardlink));
     const auto saved_token = slot->user_data;
     if constexpr (Op::kSqeSlots == 1) {
       op.Encode(*slot);
     } else {
-      op.Encode(*reinterpret_cast<abi::FlatSqe128*>(slot));
+      abi::FlatSqe128 image{.sqe = *slot};
+      op.Encode(image);
+      Sqe128Slot{slot[0], slot[1]}.Store(image);
     }
     slot->flags = static_cast<std::uint8_t>(slot->flags | saved_link);
     if (slot->user_data == 0) {
@@ -238,14 +251,14 @@ class SqCursor final {
   [[nodiscard]] static SqCursor FromMappedRing(std::span<std::byte> sq_ring, std::span<std::byte> sqes,
                                                const abi::IoUringParams& params) noexcept {
     auto* base = sq_ring.data();
-    auto* head = reinterpret_cast<std::uint32_t*>(base + params.sq_off.head);
-    auto* tail = reinterpret_cast<std::uint32_t*>(base + params.sq_off.tail);
-    const auto mask = *reinterpret_cast<const std::uint32_t*>(base + params.sq_off.ring_mask);
-    const auto entries = *reinterpret_cast<const std::uint32_t*>(base + params.sq_off.ring_entries);
-    auto* flags = reinterpret_cast<std::uint32_t*>(base + params.sq_off.flags);
-    auto* dropped = reinterpret_cast<std::uint32_t*>(base + params.sq_off.dropped);
+    auto* head = std::launder(reinterpret_cast<std::uint32_t*>(base + params.sq_off.head));
+    auto* tail = std::launder(reinterpret_cast<std::uint32_t*>(base + params.sq_off.tail));
+    const auto mask = *std::launder(reinterpret_cast<const std::uint32_t*>(base + params.sq_off.ring_mask));
+    const auto entries = *std::launder(reinterpret_cast<const std::uint32_t*>(base + params.sq_off.ring_entries));
+    auto* flags = std::launder(reinterpret_cast<std::uint32_t*>(base + params.sq_off.flags));
+    auto* dropped = std::launder(reinterpret_cast<std::uint32_t*>(base + params.sq_off.dropped));
     if ((params.flags & abi::kSetupNoSqArray) == 0U) {
-      auto* sq_array = reinterpret_cast<std::uint32_t*>(base + params.sq_off.array);
+      auto* sq_array = std::launder(reinterpret_cast<std::uint32_t*>(base + params.sq_off.array));
       for (std::uint32_t i = 0; i < entries; ++i) {
         sq_array[i] = i;
       }
@@ -256,7 +269,7 @@ class SqCursor final {
             entries,
             flags,
             dropped,
-            reinterpret_cast<abi::FlatSqe*>(sqes.data()),
+            static_cast<abi::FlatSqe*>(std::memmove(sqes.data(), sqes.data(), sqes.size())),
             DetectSqRingMode(params.flags)};
   }
 
@@ -339,7 +352,7 @@ class SqCursor final {
     return slot;
   }
 
-  [[nodiscard]] Result<abi::FlatSqe128*> TryReserve128() noexcept {
+  [[nodiscard]] constexpr Result<Sqe128Slot> TryReserve128() noexcept {
     if (sq_mode_ == SqRingMode::kSq64) {
       return std::unexpected(UringErrorCode::kInvalid);
     }
@@ -351,7 +364,7 @@ class SqCursor final {
       *slot = abi::FlatSqe{};
       *(slot + 1) = abi::FlatSqe{};
       ++local_tail_;
-      return reinterpret_cast<abi::FlatSqe128*>(slot);
+      return Sqe128Slot{slot[0], slot[1]};
     }
     // SqRingMode::kSqMixed: a 2-slot SQE128 must not start at (local_tail_ & mask_) == mask_.
     const bool needs_pad = (local_tail_ & mask_) == mask_;
@@ -370,7 +383,7 @@ class SqCursor final {
     *primary = abi::FlatSqe{};
     *(primary + 1) = abi::FlatSqe{};
     local_tail_ += 2U;
-    return reinterpret_cast<abi::FlatSqe128*>(primary);
+    return Sqe128Slot{primary[0], primary[1]};
   }
 
   template <class... Ops>
@@ -466,7 +479,7 @@ class SqeBatch final {
     return sqe;
   }
 
-  [[nodiscard]] Result<abi::FlatSqe128*> Reserve128() noexcept {
+  [[nodiscard]] constexpr Result<Sqe128Slot> Reserve128() noexcept {
     if (cursor_ == nullptr) return std::unexpected(UringErrorCode::kBadRing);
     auto sqe = cursor_->TryReserve128();
     if (!sqe) {

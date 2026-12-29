@@ -13,9 +13,18 @@ static_assert(CheckKernelRelease("6.16.0", 6, 16).has_value());
 static_assert(ParseKernelVersion("6.18.0.1")->patch == 0);
 static_assert(ParseKernelVersion("6.18.1.2-microsoft-standard-WSL2")->patch == 1);
 static_assert(CheckKernelRelease("6.18.0.1").has_value());
+struct BadQuery : NativeProbeBackend {
+  static std::int64_t Register(std::int32_t fd, std::uint32_t op, void* data, std::uint32_t n) noexcept {
+    if (op != abi::kRegisterQuery) return NativeProbeBackend::Register(fd, op, data, n);
+    static_cast<abi::IoUringQueryHdr*>(data)->result = -4096;
+    return 0;
+  }
+};
 int main() {
   if (const int gate = test_support::SkipBelowKernel(6, 16); gate >= 0) return gate;
   RequiredCaps req{};
+  auto invalid = KernelCaps::Probe<BadQuery>(req);
+  if (invalid || invalid.error() != UringErrorCode::kProtocolViolation) return 8;
   if (!req.RequireOpcode(abi::kOpNop)) return 2;
   req.required_futex = kFutexU32 | kFutexNuma | kFutexMpol;
   auto caps = KernelCaps::Probe(req);

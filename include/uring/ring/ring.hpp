@@ -165,6 +165,7 @@ class KernelRing final {
   [[nodiscard]] CqRingMode CqMode() const noexcept { return cq_.CqMode(); }
   [[nodiscard]] RingMode Mode() const noexcept { return sq_.Mode(); }
   [[nodiscard]] std::int32_t Fd() const noexcept { return ring_fd_.get(); }
+  [[nodiscard]] constexpr bool IsKernelBacked() const noexcept { return true; }
   [[nodiscard]] bool HasRegisteredFd() const noexcept { return registered_fd_.valid(); }
 
   [[nodiscard]] Result<void> ResizeRings(std::uint32_t sq_entries, std::uint32_t cq_entries = 0U) const noexcept {
@@ -186,20 +187,25 @@ class KernelRing final {
     return {};
   }
 
-  [[nodiscard]] Result<std::uint32_t> PollKernelCompletions(std::uint32_t min_complete = 0U,
-                                                            std::uint32_t flags = abi::kEnterGetevents,
-                                                            const void* arg = nullptr, std::size_t arg_size = 0U) noexcept {
+  [[nodiscard]] Result<std::uint32_t> EnterRegisteredOrRaw(std::uint32_t to_submit, std::uint32_t min_complete,
+                                                           std::uint32_t flags, const void* arg = nullptr,
+                                                           std::size_t arg_size = 0) noexcept {
     std::int32_t target_fd = ring_fd_.get();
-    flags |= abi::kEnterGetevents;
+
     if (registered_fd_.valid()) {
       target_fd = static_cast<std::int32_t>(registered_fd_.index());
       flags |= abi::kEnterRegisteredRing;
     }
-    auto entered = ToResult(sys::SysIoUringEnter(target_fd, 0U, min_complete, flags, arg, arg_size));
+    auto entered = ToResult(sys::SysIoUringEnter(target_fd, to_submit, min_complete, flags, arg, arg_size));
     if (!entered) return std::unexpected(entered.error());
     return static_cast<std::uint32_t>(*entered);
   }
 
+  [[nodiscard]] Result<std::uint32_t> PollKernelCompletions(std::uint32_t min_complete = 0U,
+                                                            std::uint32_t flags = abi::kEnterGetevents,
+                                                            const void* arg = nullptr, std::size_t arg_size = 0U) noexcept {
+    return EnterRegisteredOrRaw(0, min_complete, flags | abi::kEnterGetevents, arg, arg_size);
+  }
   [[nodiscard]] Result<std::uint32_t> SubmitAndWait(std::uint32_t min_complete, std::uint32_t extra_enter_flags = 0U,
                                                     const void* arg = nullptr, std::size_t arg_size = 0U) noexcept {
     const std::uint32_t to_submit = sq_.PrepareSubmit();
@@ -207,18 +213,13 @@ class KernelRing final {
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     std::uint32_t flags = extra_enter_flags;
-    if (min_complete > 0U || (params_.flags & abi::kSetupDeferTaskrun) != 0U) {
+    if (min_complete > 0U || sq_.HasCqOverflow() || sq_.HasTaskrun() || (params_.flags & abi::kSetupDeferTaskrun) != 0U) {
       flags |= abi::kEnterGetevents;
     }
     if (sq_.NeedsWakeup()) {
       flags |= abi::kEnterSqWakeup;
     }
-    std::int32_t target_fd = ring_fd_.get();
-    if (registered_fd_.valid()) {
-      target_fd = static_cast<std::int32_t>(registered_fd_.index());
-      flags |= abi::kEnterRegisteredRing;
-    }
-    auto entered = ToResult(sys::SysIoUringEnter(target_fd, to_submit, min_complete, flags, arg, arg_size));
+    auto entered = EnterRegisteredOrRaw(to_submit, min_complete, flags, arg, arg_size);
     if (!entered) {
       sq_.SyncSubmittedWithHead();
       return std::unexpected(entered.error());
@@ -263,7 +264,7 @@ class ScriptedRing final {
   CqCursor cq_{};
   bool auto_complete_nops_{true};
   bool consume_sq_on_submit_{true};
-  std::int32_t simulated_fd_{0};
+
   bool has_registered_fd_{true};
   std::uint16_t next_personality_{1U};
   std::uint32_t last_register_opcode_{0U};
@@ -301,7 +302,8 @@ class ScriptedRing final {
   [[nodiscard]] constexpr SqRingMode SqMode() const noexcept { return sq_.SqMode(); }
   [[nodiscard]] constexpr CqRingMode CqMode() const noexcept { return cq_.CqMode(); }
   [[nodiscard]] constexpr RingMode Mode() const noexcept { return sq_.Mode(); }
-  [[nodiscard]] constexpr std::int32_t Fd() const noexcept { return simulated_fd_; }
+  [[nodiscard]] constexpr std::int32_t Fd() const noexcept { return -1; }
+  [[nodiscard]] constexpr bool IsKernelBacked() const noexcept { return false; }
   [[nodiscard]] constexpr bool HasRegisteredFd() const noexcept { return has_registered_fd_; }
 
   [[nodiscard]] constexpr Result<void> ResizeRings(std::uint32_t sq_entries, std::uint32_t cq_entries = 0U) noexcept {
@@ -395,6 +397,10 @@ class ScriptedRing final {
             ScriptCqe(UserDataToken::from_raw(sqe.user_data), res, 0U);
           }
         }
+      } else if (auto_complete_nops_ && sqe.opcode == abi::kOpAsyncCancel && sqe.operation_flags == 0 &&
+                 cq_.TerminalPending(UserDataToken::from_raw(sqe.address))) {
+        // An earlier NOP in this submission has already retired before its cancellation runs.
+        ScriptCqe(UserDataToken::from_raw(sqe.user_data), -static_cast<std::int32_t>(UringErrorCode::kNoEntry));
       }
       cursor += step;
     }

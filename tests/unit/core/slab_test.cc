@@ -124,7 +124,8 @@ static_assert(same_batch_multishot_more_and_final());
 constexpr bool same_batch_zc_primary_and_notif() {
   OperationSlab<Payload, 1> slab(7);
   const auto token = *slab.TryAllocate(OpKind::kZeroCopy);
-  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kMore) || !slab.Complete(token, CqeClass::kNotification))
+  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kMore) || slab.Complete(token, CqeClass::kMore) ||
+      !slab.Complete(token, CqeClass::kNotification))
     return false;
   if (!slab.FinishDispatch(token) || !slab.Get(token)) return false;
   return slab.FinishDispatch(token) && !slab.Get(token);
@@ -132,26 +133,29 @@ constexpr bool same_batch_zc_primary_and_notif() {
 constexpr bool zc_notif_first_then_no_more_primary() {
   OperationSlab<Payload, 1> slab(7);
   const auto token = *slab.TryAllocate(OpKind::kZeroCopy);
-  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kNotification) || !slab.Complete(token, CqeClass::kTerminal))
+  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kNotification) || slab.Complete(token, CqeClass::kNotification) ||
+      !slab.Complete(token, CqeClass::kTerminal))
     return false;
   if (!slab.FinishDispatch(token) || !slab.Get(token)) return false;
   return slab.FinishDispatch(token) && !slab.Get(token);
 }
 static_assert(same_batch_zc_primary_and_notif());
 static_assert(zc_notif_first_then_no_more_primary());
-constexpr bool oneshot_with_more_stays_armed() {
+constexpr bool oneshot_rejects_extra_events() {
   OperationSlab<Payload, 1> slab(7);
   const auto token = *slab.TryAllocate(OpKind::kOneShot);
-  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kMore) || !slab.FinishDispatch(token)) return false;
+  if (!slab.Arm(token) || slab.Complete(token, CqeClass::kMore) || slab.Complete(token, CqeClass::kNotification)) return false;
   if (!slab.Get(token) || State(*slab.Header(token)) != OpState::kArmed) return false;
   return slab.Complete(token, CqeClass::kTerminal) && slab.FinishDispatch(token) && !slab.Get(token);
 }
-static_assert(oneshot_with_more_stays_armed());
+static_assert(oneshot_rejects_extra_events());
 constexpr bool chain_with_zc_member_waits_notif() {
   OperationSlab<Payload, 1> slab(7);
   const auto token = *slab.TryAllocate(OpKind::kChain, 2);
   const auto timeout = token.with<^^TokenSpec::member>(1U);
-  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kMore) || !slab.Complete(timeout, CqeClass::kTerminal)) return false;
+  if (!slab.Arm(token) || !slab.Complete(token, CqeClass::kMore) || slab.Complete(token, CqeClass::kMore) ||
+      !slab.Complete(timeout, CqeClass::kTerminal))
+    return false;
   if (!slab.FinishDispatch(token) || !slab.FinishDispatch(timeout) || !slab.Get(token)) return false;
   if (slab.TryAllocate(OpKind::kOneShot) || !slab.Complete(token, CqeClass::kNotification)) return false;
   return slab.FinishDispatch(token) && !slab.Get(token);
@@ -171,7 +175,7 @@ constexpr bool rearm_requires_submission() {
 static_assert(rearm_requires_submission());
 constexpr bool batch_pin_limit_preserves_cqe() {
   OperationSlab<Payload, 1> slab(7);
-  const auto token = *slab.TryAllocate(OpKind::kOneShot);
+  const auto token = *slab.TryAllocate(OpKind::kMultishot);
   if (!slab.Arm(token)) return false;
   for (unsigned i = 0; i < kMaxDispatchPins; ++i)
     if (!slab.Complete(token, CqeClass::kMore)) return false;
@@ -207,7 +211,7 @@ static_assert(chain_notif_first_waits_primary());
 int main() {
   volatile std::uint32_t seed = 13;
   return batch_pin_limit_preserves_cqe() && chain_multiple_zc_members() && chain_notif_first_waits_primary() &&
-                 rearm_requires_submission() && chain_with_zc_member_waits_notif() && oneshot_with_more_stays_armed() &&
+                 rearm_requires_submission() && chain_with_zc_member_waits_notif() && oneshot_rejects_extra_events() &&
                  same_batch_zc_primary_and_notif() && zc_notif_first_then_no_more_primary() &&
                  same_batch_multishot_more_and_final() && stale_token_dropped(seed) && generation_exhaustion_retires_slot() &&
                  multishot_more_retains_slot() && chain_member_countdown_retires() && deferred_queue_fifo_order() &&

@@ -10,6 +10,7 @@
 #include <uring/abi/uapi_io_uring.hpp>
 #include <uring/caps/required_caps.hpp>
 #include <uring/core/op_header.hpp>
+#include <uring/sys/syscall.hpp>
 namespace uring::ops {
 class[[= uarch::layout::register_leaf]] UserAddress;
 class UserAddress {
@@ -28,6 +29,7 @@ static_assert(sizeof(UserAddress) == 8 && uarch::NoPadding<UserAddress> && uarch
 namespace detail {
 [[nodiscard]] constexpr std::uint32_t EncodeDirectFileIndex(std::uint32_t file_index) noexcept {
   // Zero selects a process fd in the ABI; the allocation sentinel bypasses the slot bias.
+  if (file_index == abi::kFileIndexAlloc - 1U) sys::Panic("direct file index collides with allocation sentinel");
   return file_index == abi::kFileIndexAlloc ? abi::kFileIndexAlloc : file_index + 1U;
 }
 
@@ -203,6 +205,10 @@ using UntrackedNop = detail::Operation<abi::kOpNop, OpKind::kOneShot, 1, false, 
 [[nodiscard]] constexpr UntrackedNop PrepareSkipSuccessNop() noexcept { return PreparePadNop(); }
 [[nodiscard]] constexpr Timeout PrepareTimeout(UserAddress time, std::uint32_t count, std::uint32_t flags = 0) noexcept {
   return Timeout{{.fd = -1, .offset = count, .address = time.Raw(), .len = 1, .operation_flags = flags}};
+}
+[[nodiscard]] constexpr auto PrepareTimeoutMultishot(UserAddress time, std::uint32_t count, std::uint32_t flags = 0) noexcept {
+  return detail::Operation<abi::kOpTimeout, OpKind::kMultishot>{
+      {.fd = -1, .offset = count, .address = time.Raw(), .len = 1, .operation_flags = flags | abi::kTimeoutMultishot}};
 }
 [[nodiscard]] constexpr TimeoutRemove PrepareTimeoutRemove(UserDataToken target, std::uint32_t flags = 0) noexcept {
   return TimeoutRemove{{.fd = -1, .address = target.raw(), .operation_flags = flags}};

@@ -41,10 +41,13 @@ using uring::ring::ZeroCopy64Op;
   constexpr UserDataToken token_128 = MakeToken(9U, 0U, 2U, 1U);
   auto chain = ring.Sq().TryReserveChain<OneShot128Op>(token_128);
   if (!chain || !chain->prefix_padded || chain->slots_consumed != 3U) return false;
-  auto* sqe128 = chain->Member128(0);
-  if (sqe128 == nullptr) return false;
+  auto sqe128 = chain->Member128(0);
+  if (!sqe128) return false;
   sqe128->sqe.opcode = static_cast<std::uint8_t>(uring::abi::kOpNop128);
-  sqe128->extension[0] = 0xdeadbeefcafe1234ULL;
+  uring::abi::FlatSqe128 image{.sqe = sqe128->sqe};
+  image.extension[0] = 0xdeadbeefcafe1234ULL;
+  sqe128->Store(image);
+  if (std::bit_cast<std::array<std::uint64_t, 8>>(ring.Sq().SlotAt(1))[0] != image.extension[0]) return false;
 
   // Verify the pad at slot 3 has kOpNop, kSqeCqeSkipSuccess, kNullToken, and no kSqeIoLink.
   const auto& pad = ring.Sq().SlotAt(3U);
@@ -110,15 +113,21 @@ using uring::ring::ZeroCopy64Op;
   constexpr UserDataToken token_a = MakeToken(1U, 0U, 1U, 1U);
   constexpr UserDataToken token_b = MakeToken(2U, 0U, 1U, 1U);
 
+  ring.ScriptCqe(MakeToken(0, 0, 0, 0x80000001U), 0);
+  if (ring.Cq().Available() != 0) return false;
+  std::array<ReapedCqe, 1> internal{};
+  if (ring.Cq().ReapBatch(internal) != 1) return false;
+  const auto initial = ring.Cq().SharedHead();
   ring.ScriptSkipCqe();
   ring.ScriptCqe32(token_a, 128, 0U, 0xaaaaULL, 0xbbbbULL);
   ring.ScriptCqe(token_b, 64, 0U);
+  if (ring.Cq().Available() != 2U) return false;
 
   std::array<ReapedCqe, 4> out{};
   bool released_early = false;
   const auto reaped = ring.Cq().ReapAndDispatch(out, [&](std::span<const ReapedCqe> batch) {
     // 1 slot for skip + 2 slots for CQE32 + 1 slot for standard CQE = 4 slots released before callback runs.
-    released_early = (ring.Cq().SharedHead() == 4U) && (ring.Cq().Available() == 0U) && (batch.size() == 2U);
+    released_early = (ring.Cq().SharedHead() == initial + 4U) && (ring.Cq().Available() == 0U) && (batch.size() == 2U);
   });
   if (reaped != 2U || !released_early) return false;
   if (!out[0].HasExtra() || out[0].extra[0] != 0xaaaaULL || out[0].extra[1] != 0xbbbbULL) return false;
@@ -179,8 +188,8 @@ using uring::ring::ZeroCopy64Op;
     for (std::uint32_t i = 0; i < 4U; ++i) {
       auto sqe128 = ring->Sq().TryReserve128();
       if (!sqe128) return false;
-      (*sqe128)->sqe.opcode = static_cast<std::uint8_t>(uring::abi::kOpNop);
-      (*sqe128)->sqe.user_data = MakeToken(i + 1U, 0U, 2U, 1U).raw();
+      sqe128->sqe.opcode = static_cast<std::uint8_t>(uring::abi::kOpNop);
+      sqe128->sqe.user_data = MakeToken(i + 1U, 0U, 2U, 1U).raw();
     }
     if (!ring->SubmitAndWait(4U)) return false;
     std::array<ReapedCqe, 4> cqes{};
@@ -227,7 +236,7 @@ using uring::ring::ZeroCopy64Op;
     constexpr UserDataToken mixed_token = MakeToken(4U, 0U, 2U, 7U);
     auto chain = ring->Sq().TryReserveChain<OneShot128Op>(mixed_token);
     if (!chain || !chain->prefix_padded) return false;
-    auto* sqe128 = chain->Member128(0);
+    auto sqe128 = chain->Member128(0);
     sqe128->sqe.opcode = static_cast<std::uint8_t>(uring::abi::kOpNop128);
     sqe128->sqe.nop_flags() = uring::abi::kNopCqe32 | uring::abi::kNopInjectResult;
     sqe128->sqe.len = 77U;
@@ -260,6 +269,7 @@ using uring::ring::ZeroCopy64Op;
 [[nodiscard]] constexpr bool TestScriptedResize() noexcept {
   for (auto mode : std::array{RingMode::kStandard64_16, RingMode::kFull128_32, RingMode::kMixed64_128_16_32}) {
     ScriptedRing ring(4U, 8U, mode);
+    if (ring.IsKernelBacked() || ring.Fd() != -1) return false;
     if (!ring.ResizeRings(16U) || ring.Params().sq_entries != 16U || ring.Params().cq_entries != 32U ||
         ring.Sq().Mask() != 15U || ring.Cq().Mask() != 31U || ring.Mode() != mode)
       return false;

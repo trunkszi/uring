@@ -72,7 +72,7 @@ struct ProactorConfig {
   std::uint32_t setup_flags = 0;
   bool enable_optimizations = true;
   [[nodiscard]] constexpr Result<void> Validate() const noexcept {
-    if (static_cast<unsigned>(geometry) > 2 || entries == 0 || (cq_entries && *cq_entries < entries) ||
+    if (static_cast<unsigned>(geometry) > 2 || entries == 0 || entries > 0x7fffffffU || (cq_entries && *cq_entries < entries) ||
         (setup_flags & ~(abi::kSetupClamp | abi::kSetupSubmitAll | abi::kSetupNoSqArray)) != 0 ||
         (mode.IsBusyPoll() && !enable_optimizations) || static_cast<unsigned>(mode.kind) > 3 ||
         (shutdown_stall_timeout && shutdown_stall_timeout->count() < 0))
@@ -142,39 +142,41 @@ struct LoopRequest {
   bool harvest_count = false;
 };
 struct ConfiguredTag {};
+[[nodiscard]] constexpr abi::KernelTimespec SplitTimeout(std::chrono::nanoseconds duration) noexcept {
+  constexpr auto seconds = uarch::arithmetic::divisor_u64<1000000000ULL>();
+  auto [whole, part] = seconds.div_rem(static_cast<std::uint64_t>(duration.count()));
+  return {static_cast<std::int64_t>(whole), static_cast<std::int64_t>(part)};
+}
 template <class Ring>
 [[nodiscard]] Result<std::uint32_t> EnterConfigured(Ring& ring, const ProactorConfig& config, std::uint32_t minimum,
                                                     std::optional<std::chrono::nanoseconds> timeout) noexcept {
   auto& sq = ring.Sq();
   const auto published = sq.UnflushedCount() != 0 ? sq.FlushTail() : 0U;
   const bool already_published = published != 0 || sq.FlushedTail() != sq.Head();
-  if (config.mode.UsesSqPoll()) {
-    if (published != 0) std::atomic_thread_fence(std::memory_order_seq_cst);
-    if constexpr (std::same_as<Ring, KernelRing>) {
-      if (sq.NeedsWakeup() && already_published) {
-        auto result = ToResult(sys::SysIoUringEnter(ring.Fd(), 0, 0, abi::kEnterSqWakeup, nullptr, 0));
-        if (!result && result.error() != UringErrorCode::kInterrupted && result.error() != UringErrorCode::kAgain &&
-            result.error() != UringErrorCode::kBusy)
-          return std::unexpected(result.error());
-      }
-      sq.CompleteSubmit(0, true);
-      return published;
-    }
-  }
+  if (config.mode.UsesSqPoll() && already_published) std::atomic_thread_fence(std::memory_order_seq_cst);
   abi::KernelTimespec time{};
   abi::IoUringGeteventsArg arg{};
-  std::uint32_t flags = config.mode.UsesIoPoll() ? abi::kEnterGetevents : 0;
+  const bool events = minimum != 0 || timeout || config.mode.UsesIoPoll() || sq.HasTaskrun() || sq.HasCqOverflow();
+  std::uint32_t flags = events ? abi::kEnterGetevents : 0;
   std::uint32_t features = 0;
   if constexpr (requires { ring.Params(); }) features = ring.Params().features;
-  if (config.mode.event_driven.no_iowait && (features & abi::kFeatNoIowait) != 0) flags |= abi::kEnterNoIowait;
+  if (events && config.mode.event_driven.no_iowait && (features & abi::kFeatNoIowait) != 0) flags |= abi::kEnterNoIowait;
   if (timeout) {
-    time = {timeout->count() / 1000000000, timeout->count() % 1000000000};
+    time = SplitTimeout(*timeout);
     arg.ts = sys::Address(&time);
   }
   if ((features & abi::kFeatMinTimeout) != 0) arg.min_wait_usec = config.mode.event_driven.batch_wait_usec;
-  if (timeout || arg.min_wait_usec != 0) flags |= abi::kEnterExtArg;
-  if (timeout) flags |= abi::kEnterGetevents;
-  auto entered = [&]() noexcept {
+  if (events && (timeout || arg.min_wait_usec != 0)) flags |= abi::kEnterExtArg;
+  if (config.mode.UsesSqPoll() && already_published && sq.NeedsWakeup()) flags |= abi::kEnterSqWakeup;
+  auto entered = [&]() noexcept -> Result<std::uint32_t> {
+    if constexpr (requires { ring.EnterRegisteredOrRaw(0, minimum, flags, &arg, sizeof(arg)); }) {
+      if (config.mode.UsesSqPoll()) {
+        sq.CompleteSubmit(0, true);
+        if (flags == 0) return 0U;
+        return ring.EnterRegisteredOrRaw(0, minimum, flags, (flags & abi::kEnterExtArg) ? &arg : nullptr,
+                                         (flags & abi::kEnterExtArg) ? sizeof(arg) : 0);
+      }
+    }
     if constexpr (requires { ring.SubmitAndWait(minimum, flags, &arg, sizeof(arg)); })
       return ring.SubmitAndWait(minimum, flags, (flags & abi::kEnterExtArg) ? &arg : nullptr,
                                 (flags & abi::kEnterExtArg) ? sizeof(arg) : 0);
@@ -184,11 +186,11 @@ template <class Ring>
   if (!entered) {
     if (already_published && (entered.error() == UringErrorCode::kInterrupted || entered.error() == UringErrorCode::kAgain ||
                               entered.error() == UringErrorCode::kBusy))
-      return published;
+      return 0U;
     if (entered.error() == UringErrorCode::kTimerExpired) return std::unexpected(UringErrorCode::kTimedOut);
     return std::unexpected(entered.error());
   }
-  return published;
+  return *entered;
 }
 template <class Ring>
 [[nodiscard]] Result<void> PollKernelOnly(Ring& ring, std::uint32_t minimum = 0,
@@ -197,7 +199,7 @@ template <class Ring>
   abi::IoUringGeteventsArg arg{};
   auto flags = abi::kEnterGetevents;
   if (timeout) {
-    time = {timeout->count() / 1000000000, timeout->count() % 1000000000};
+    time = SplitTimeout(*timeout);
     arg.ts = sys::Address(&time);
     flags |= abi::kEnterExtArg;
   }
@@ -239,6 +241,8 @@ class ProactorLoops {
     auto& self = Self();
     if (self.driving_ || self.in_callback_dispatch_) return std::unexpected(UringErrorCode::kReentrantDrive);
     if (self.Stage() == DrainStage::kClosed) return 0;
+    auto cancels = self.ProcessCancellations(self.state_->cancellations.Size());
+    if (!cancels) return std::unexpected(cancels.error());
     auto replay = self.Replay();
     auto submitted = EnterConfigured(self.Backend(), config_, 0, std::nullopt);
     if (!replay) return std::unexpected(replay.error());
@@ -255,8 +259,9 @@ class ProactorLoops {
     auto& self = Self();
     if (self.driving_ || self.in_callback_dispatch_) return std::unexpected(UringErrorCode::kReentrantDrive);
     if (self.InFlight() == 0 && self.DeferredCount() == 0 && self.internal_in_flight_ == 0 &&
-        self.Backend().Sq().UnflushedCount() == 0 && self.Backend().Cq().Available() == 0 &&
-        self.Stage() == DrainStage::kRunning && self.state_->controls.Empty())
+        self.Backend().Sq().UnflushedCount() == 0 && self.Backend().Cq().SharedHead() == self.Backend().Cq().Tail() &&
+        self.Stage() == DrainStage::kRunning && self.state_->controls.Empty() && !self.Backend().Sq().HasTaskrun() &&
+        !self.Backend().Sq().HasCqOverflow())
       return 0;
     auto result = self.Drive(DriveMode::kPoll, dispatcher, LoopRequest{true, 0, std::nullopt, true});
     if (!result) return std::unexpected(result.error());
@@ -292,9 +297,9 @@ class ProactorLoops {
     if (!result) return std::unexpected(result.error());
     return static_cast<std::uint32_t>(*result);
   }
-  template <class Dispatcher>
-  [[nodiscard]] Result<void> ShutdownWith(Dispatcher&& dispatcher,
-                                          std::optional<std::chrono::nanoseconds> stall = std::nullopt) noexcept {
+  template <class Dispatcher, class Clock = std::chrono::steady_clock>
+  [[nodiscard]] Result<void> ShutdownWith(Dispatcher&& dispatcher, std::optional<std::chrono::nanoseconds> stall = std::nullopt,
+                                          std::optional<std::size_t> steps = std::nullopt, Clock clock = {}) noexcept {
     auto& self = Self();
     if (self.driving_ || self.in_callback_dispatch_) return std::unexpected(UringErrorCode::kReentrantDrive);
     if (self.Stage() == DrainStage::kClosed) return {};
@@ -309,17 +314,22 @@ class ProactorLoops {
     bounded_shutdown_ = true;
     auto started = self.BeginDrain();
     if (!started) return started;
-    auto last_progress = std::chrono::steady_clock::now();
+    auto last_progress = clock.now();
     while (self.Stage() != DrainStage::kQuiescent) {
+      if (steps) {
+        if (*steps == 0) return std::unexpected(UringErrorCode::kTimedOut);
+        --*steps;
+      }
       const auto before = self.Backend().Cq().SharedHead();
       auto progress = Tick(dispatcher);
       if (!progress && progress.error() != UringErrorCode::kNoEntry) return std::unexpected(progress.error());
       const bool harvested = (progress && *progress != 0) || self.Backend().Cq().SharedHead() != before;
-      if (harvested) last_progress = std::chrono::steady_clock::now();
+      if (harvested) last_progress = clock.now();
       if (self.Stage() == DrainStage::kQuiescent) break;
-      const auto elapsed = std::chrono::steady_clock::now() - last_progress;
+      const auto elapsed = clock.now() - last_progress;
       if (elapsed >= budget) return std::unexpected(UringErrorCode::kTimedOut);
-      if (!harvested && config_.mode.kind == ProactorModeKind::kEventDriven && self.Backend().Sq().UnflushedCount() == 0) {
+      if (!steps && !harvested && config_.mode.kind == ProactorModeKind::kEventDriven &&
+          self.Backend().Sq().UnflushedCount() == 0) {
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(budget - elapsed);
         auto waited = PollKernelOnly(self.Backend(), 1, std::min(remaining, std::chrono::nanoseconds(10000000)));
         if (!waited && waited.error() != UringErrorCode::kTimedOut) return waited;
@@ -339,10 +349,11 @@ template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
 class BasicProactor;
 class ProactorBuilder {
   ProactorConfig config_{};
+  std::optional<std::uint32_t> entries_;
 
  public:
   ProactorBuilder& Entries(std::uint32_t value) noexcept {
-    config_.entries = value;
+    entries_ = value;
     return *this;
   }
   ProactorBuilder& CqEntries(std::uint32_t value) noexcept {
@@ -371,11 +382,15 @@ class ProactorBuilder {
   }
   template <class Engine = BasicProactor<KernelRing, 11, 8>>
   [[nodiscard]] Result<Engine> Build() const noexcept {
-    return Engine::CreateConfigured(config_);
+    auto config = config_;
+    config.entries = entries_.value_or(config.entries);
+    return Engine::CreateConfigured(config);
   }
   template <class Engine = BasicProactor<ScriptedRing, 11, 8>>
   [[nodiscard]] Result<Engine> BuildScripted() const noexcept {
-    return Engine::CreateConfigured(config_);
+    auto config = config_;
+    config.entries = entries_.value_or(32U);
+    return Engine::CreateConfigured(config);
   }
 };
 }  // namespace uring
