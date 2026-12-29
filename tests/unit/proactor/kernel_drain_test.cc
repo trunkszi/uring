@@ -55,8 +55,50 @@ bool SqPollShutdown(unsigned count) {
   }
   return engine->Stage() == DrainStage::kClosed;
 }
+struct FirstCancelMiss {
+  KernelRing& ring;
+  bool missed{};
+  auto& Sq() const noexcept { return ring.Sq(); }
+  auto& Cq() const noexcept { return ring.Cq(); }
+  auto Submit() noexcept { return ring.Submit(); }
+  auto SubmitAndWait(std::uint32_t minimum) noexcept { return ring.SubmitAndWait(minimum); }
+  auto EnterRegisteredOrRaw(std::uint32_t count, std::uint32_t minimum, std::uint32_t flags, const void* arg,
+                            std::size_t size) noexcept {
+    return ring.EnterRegisteredOrRaw(count, minimum, flags, arg, size);
+  }
+  Result<std::int64_t> Register(std::uint32_t op, const void* arg, std::uint32_t count) noexcept {
+    // Model cancellation before SQPOLL consumes the published tail, independent of thread scheduling.
+    if (op == abi::kRegisterSyncCancel && !missed) {
+      missed = true;
+      return std::unexpected(UringErrorCode::kNoEntry);
+    }
+    return ring.Register(op, arg, count);
+  }
+};
+bool SqPollDrainBlocking() {
+  using Engine = BasicProactor<FirstCancelMiss>;
+  const ProactorConfig config{.entries = 4, .mode = ProactorMode::SqPoll()};
+  auto file = sys::UniqueFd::Adopt(eventfd(0, EFD_CLOEXEC));
+  auto ring = detail::OpenConfiguredRing(config);
+  auto arena = Engine::ArenaStorage::Create();
+  if (!file || !ring || !arena) return false;
+  Engine engine{FirstCancelMiss{*ring}, std::move(*arena), config};
+  for (unsigned i = 0; i < config.entries; ++i)
+    if (!engine.Arm(1, ops::PreparePollAdd(file->get(), POLLIN))) return false;
+  Sink sink;
+  SingleDispatcher dispatcher{sink};
+  auto drained = engine.DrainBlocking(dispatcher, 100000);
+  if (!drained) {
+    std::fprintf(stderr, "SQPOLL blocking drain failed %u\n", static_cast<unsigned>(drained.error()));
+    static_cast<void>(engine.Shutdown());
+    return false;
+  }
+  return engine.Backend().missed && engine.Stage() == DrainStage::kClosed && engine.InFlight() == 0 &&
+         sink.count == config.entries && sink.canceled;
+}
 int main() {
   if (const int gate = test_support::SkipBelowKernel(6, 16); gate >= 0) return gate;
+  if (!SqPollDrainBlocking()) return 12;
   const bool sq_count = SqPollSubmitCount();
   const bool full_count = FullSubmitCount();
   if (!sq_count || !full_count) {
