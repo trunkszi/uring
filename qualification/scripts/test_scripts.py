@@ -8,6 +8,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +27,14 @@ LATENCY = {"p50_ns": 100, "p99_ns": 200, "p999_ns": 300, "p9999_ns": 400, "max_n
 @pytest.fixture
 def ctx(tmp_path):
     return ledger.RunContext("quick", tmp_path)
+
+
+@pytest.fixture
+def absent_suites(monkeypatch):
+    """Replaces every suite, because the real ones build and run heavy programs."""
+    for suite in SUITES:
+        stub = SimpleNamespace(run_suite=lambda ctx, suite=suite: ctx.unavailable(suite, "absent"))
+        monkeypatch.setitem(sys.modules, f"run_{suite}", stub)
 
 
 def passing(ctx, suite, own="uring"):
@@ -152,7 +161,7 @@ def test_unlisted_shared_file_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("entry", ["suite", "all"])
-def test_failed_start_discards_old_verdict(monkeypatch, tmp_path, entry):
+def test_failed_start_discards_old_verdict(absent_suites, monkeypatch, tmp_path, entry):
     def reject():
         raise ledger.ContractError("changed")
     monkeypatch.setattr(ledger, "LOCK_PATH", tmp_path / "lock")
@@ -169,7 +178,7 @@ def test_failed_start_discards_old_verdict(monkeypatch, tmp_path, entry):
     assert not any(path.exists() for path in old)
 
 
-def test_missing_tool_discards_old_verdict(monkeypatch, tmp_path):
+def test_missing_tool_discards_old_verdict(absent_suites, monkeypatch, tmp_path):
     monkeypatch.setattr(ledger, "LOCK_PATH", tmp_path / "lock")
     monkeypatch.setattr(prepare_host, "PROBES", {
         "genmc": (True, lambda: {"available": False, "path": "", "detail": "absent"})})
@@ -199,7 +208,7 @@ def test_crashed_suite_keeps_other_results(ctx):
     assert (summary["verdict"], summary["statuses"]) == ("PASS", {"NEG_CAUGHT": 1, "PASS": 2})
 
 
-def test_unimplemented_suites_fail_the_run(monkeypatch, tmp_path):
+def test_unavailable_suites_fail_the_run(absent_suites, monkeypatch, tmp_path):
     monkeypatch.setattr(ledger, "LOCK_PATH", tmp_path / "lock")
     out = tmp_path / "out"
     assert run.main(["--suite", "all", "--out-dir", str(out)]) == 1
@@ -274,6 +283,21 @@ def test_git_runs_without_inherited_preload(monkeypatch, tmp_path):
     assert "LD_PRELOAD" not in seen.read_text() and "QUAL_INJECT_OP" not in seen.read_text()
 
 
+def test_repeated_build_keeps_every_log(monkeypatch, ctx, tmp_path):
+    cmake = tmp_path / "bin/cmake"
+    cmake.parent.mkdir()
+    cmake.write_text(f"#!{sys.executable}\nimport sys\nprint(sys.argv[1:])\nsys.exit('broken' in sys.argv)\n")
+    cmake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(cmake.parent))
+    for _ in range(2):
+        assert ctx.build("tsan", "shared_target") == ledger.QUAL / "build/qual-clang-tsan/bin"
+    with pytest.raises(RuntimeError, match="logs/build-tsan-3.log"):
+        ctx.build("tsan", "broken")
+    logs = sorted((ctx.out_dir / "logs").iterdir())
+    assert [log.name for log in logs] == [f"{step}-tsan-{n}.log" for step in ("build", "configure") for n in (1, 2, 3)]
+    assert all("qual-clang-tsan" in log.read_text() for log in logs)
+
+
 def test_elf_check_reports_private_paths():
     clean = " 0x1 (NEEDED) Shared library: [libc.so.6]\n"
     home = f"{Path.home()}/src/x.cc".encode()
@@ -332,8 +356,19 @@ def test_comparison_rejects_different_hosts(ctx, tmp_path):
         compare_cross_lang.compare(ledgers)
 
 
+def test_comparison_requires_latency_data(ctx, tmp_path):
+    argv = ["--out", str(tmp_path / "compare.md")]
+    for side, own in compare_cross_lang.SIDES.items():
+        path = tmp_path / f"{side}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in passing(ctx, "soak", own)))
+        argv += [f"--{side}", str(path)]
+    assert compare_cross_lang.main(argv) == 1
+    assert "paced/paced_nop_sqpoll/uring: no record" in (tmp_path / "compare.md").read_text()
+
+
 def test_comparison_reports_missing_cases(ctx):
-    ledgers = {side: passing(ctx, "soak", own) for side, own in compare_cross_lang.SIDES.items()}
+    ledgers = {side: passing(ctx, "paced", own) + passing(ctx, "soak", own)
+               for side, own in compare_cross_lang.SIDES.items()}
     ledgers["rust"].pop()
     report, problems = compare_cross_lang.compare(ledgers)
     assert problems == ["rust: soak/neg_ring_fd_or_mmap_leak/liburing-rs: no record"]

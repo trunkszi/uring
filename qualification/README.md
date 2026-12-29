@@ -27,14 +27,14 @@ python3 -B qualification/scripts/compare_cross_lang.py \
 
 `run.py` exits with 0 only if every case in the selected suites has an accepted
 result. A suite without an implementation reports `UNAVAILABLE`, and its
-negative control then fails the run. All six suites are in that state now, so
-the second command exits with 1.
+negative control then fails the run. The comparison exits with 0 only if both
+files are complete and contain the `paced` suite.
 
 ## Layout
 
 ```text
 specs/      case matrix, record schema and checksums of the shared files
-harness/    C++26 support: records, frames, histogram, /proc, allocation counter
+harness/    C++26 support: records, frames, histogram, /proc, steady-state counts
 model/      litmus tests for herd7 and models for GenMC
 ub_dma/     sanitizer runs and buffers the kernel owns while they are protected
 stress/     tiny rings, signal storms and injected system call failures
@@ -56,10 +56,14 @@ A suite owns its directory and its `scripts/run_<suite>.py`. The top-level
 | `qual-clang-tsan` | ThreadSanitizer |
 
 ```bash
-cmake -S qualification --preset qual-clang-release
-cmake --build qualification/build/qual-clang-release -j 4 --target qual_harness_unit
-qualification/build/qual-clang-release/bin/qual_harness_unit
+cd qualification
+cmake --preset qual-clang-release
+cmake --build --preset qual-clang-release --target qual_harness_unit
+build/qual-clang-release/bin/qual_harness_unit
 ```
+
+Build through the preset. It sets the environment that vcpkg needs if CMake has
+to configure the tree again.
 
 The presets need the `clang-glibc` toolchain below `$TOOLCHAIN_ROOT` or
 `~/.local/toolchain`. Release programs carry no `RPATH`, link the C++ runtime
@@ -105,6 +109,11 @@ operations:
   when it reports a missing kernel feature.
 - `record(case_id, status, execution)` creates a record for a tool that does not
   print one. The suite must check the exit status itself.
+
+Two harness types cover the steady state. `AllocationWindow` counts heap
+allocations. `SyscallWindow` limits the counts of the preloaded
+`uring_fault_inject` library and returns an error if that library or
+`QUAL_SYSCALL_COUNT_FILE` is missing.
 
 Heavy runs hold `/run/lock/uring-qual.lock`. The outermost script takes the lock
 and sets `QUAL_LOCK_HELD=1`, so nested scripts do not wait for it.

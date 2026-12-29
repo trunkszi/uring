@@ -61,3 +61,10 @@ foreach(pillar IN ITEMS model ub_dma stress fuzz paced soak)
     add_subdirectory(${pillar})
   endif()
 endforeach()
+
+# Only the release profile has the interposer, so only its unit test can count real system calls.
+if(TARGET uring_fault_inject)
+  add_dependencies(qual_harness_unit uring_fault_inject)
+  target_compile_definitions(qual_harness_unit PRIVATE
+    "URING_QUAL_INTERPOSER=\"$<TARGET_FILE_NAME:uring_fault_inject>\"")
+endif()
