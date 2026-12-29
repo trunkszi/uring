@@ -438,12 +438,23 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
   g_sigusr1_hits.store(0U, std::memory_order_relaxed);
   const pthread_t target_thread = ::pthread_self();
   std::atomic<bool> stop_pacer{false};
+  std::atomic<bool> in_setup{false};
+  std::atomic<bool> pacer_in_burst{false};
   std::thread pacer([&]() noexcept {
     timespec next{};
     ::clock_gettime(CLOCK_MONOTONIC, &next);
     while (!stop_pacer.load(std::memory_order_relaxed)) {
+      if (in_setup.load(std::memory_order_acquire)) {
+        pacer_in_burst.store(true, std::memory_order_release);
+        while (in_setup.load(std::memory_order_acquire) && !stop_pacer.load(std::memory_order_relaxed)) {
+          ::pthread_kill(target_thread, SIGUSR1);
+        }
+        pacer_in_burst.store(false, std::memory_order_release);
+        ::clock_gettime(CLOCK_MONOTONIC, &next);
+        continue;
+      }
       ::pthread_kill(target_thread, SIGUSR1);
-      next.tv_nsec += 500'000L;  // 2000 Hz async SIGUSR1
+      next.tv_nsec += 50'000L;  // 20 kHz during reaping so setup handoff wakes within <= 50 us
       if (next.tv_nsec >= 1'000'000'000L) {
         next.tv_sec += 1;
         next.tv_nsec -= 1'000'000'000L;
@@ -454,7 +465,7 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
 
   bool ok = true;
   constexpr std::uint32_t kEntries = 4U;
-  constexpr int kRounds = 25;
+  constexpr int kRounds = 40;
   for (int round = 0; round < kRounds && ok; ++round) {
     uring::abi::IoUringParams params{};
     params.flags = uring::abi::kSetupSqPoll | uring::abi::kSetupSingleIssuer | uring::abi::kSetupCqSize |
@@ -467,7 +478,11 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
       ok = false;
       break;
     }
+    in_setup.store(true, std::memory_order_release);
+    while (!pacer_in_burst.load(std::memory_order_acquire)) {
+    }
     auto ring = KernelRing::CreateWithParams(kEntries, params, false, std::move(*storage));
+    in_setup.store(false, std::memory_order_release);
     std::uint64_t after_mask = 0;
     if (!ReadThreadSigmask(after_mask) || after_mask != expected_mask) {
       std::fprintf(stderr, "round %d: sigmask mismatch (after=0x%llx expected=0x%llx)\n", round,
@@ -483,7 +498,7 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
 
     std::uint32_t last_cq_tail = ring->Cq().Tail();
     std::uint32_t seq = 1U;
-    const auto round_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    const auto round_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(45);
     std::array<ReapedCqe, kEntries> cqes{};
     std::array<UserDataToken, kEntries> submitted{};
     while (std::chrono::steady_clock::now() < round_end && ok) {
@@ -492,7 +507,7 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
         if (ring->Sq().NeedsWakeup()) {
           static_cast<void>(ring->EnterRegisteredOrRaw(0U, 0U, uring::abi::kEnterSqWakeup));
         }
-        if (std::chrono::steady_clock::now() > sq_deadline) {
+        if (std::chrono::steady_clock::now() > sq_deadline && ring->Sq().FreeSlots() < kEntries) {
           std::fprintf(stderr, "round %d: SQ stalled waiting for free slots (head=%u tail=%u)\n", round, ring->Sq().Head(),
                        ring->Sq().Tail());
           ok = false;
@@ -545,9 +560,19 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
             static_cast<void>(ring->EnterRegisteredOrRaw(0U, 0U, uring::abi::kEnterSqWakeup | uring::abi::kEnterGetevents));
           }
           if (std::chrono::steady_clock::now() > wave_deadline) {
-            std::fprintf(stderr, "round %d: stalled waiting for completions (got=%u, cq.tail=%u, last=%u)\n", round, got,
-                         ring->Cq().Tail(), last_cq_tail);
-            ok = false;
+            const auto final_n = ring->Cq().ReapBatch(std::span<ReapedCqe>(cqes.data(), kEntries - got));
+            for (std::size_t k = 0; k < final_n; ++k) {
+              if (cqes[k].completion.result != 0 || cqes[k].completion.token != submitted[got]) {
+                ok = false;
+                break;
+              }
+              ++got;
+            }
+            if (ok && got < kEntries) {
+              std::fprintf(stderr, "round %d: stalled waiting for completions (got=%u, cq.tail=%u, last=%u)\n", round, got,
+                           ring->Cq().Tail(), last_cq_tail);
+              ok = false;
+            }
             break;
           }
         }
@@ -555,6 +580,7 @@ void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_
     }
   }
 
+  in_setup.store(false, std::memory_order_release);
   stop_pacer.store(true, std::memory_order_relaxed);
   pacer.join();
   return ok && g_sigusr1_hits.load(std::memory_order_relaxed) > 0U;
