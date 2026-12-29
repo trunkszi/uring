@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <getopt.h>
 #include <sched.h>
 
@@ -24,6 +25,7 @@
 #include "liburing_c_engine.hpp"
 #include "options.hpp"
 #include "pace.hpp"
+#include "scratch_file.hpp"
 #include "stream.hpp"
 #include "uring_engine.hpp"
 
@@ -71,8 +73,8 @@ Outcome<Measurement> MeasureWith(const Options& options, E&& engine) {
 Outcome<Measurement> MeasureNops(const Options& options, RingMode mode) {
   switch (*options.engine) {
     case Engine::kUring: {
-      auto proactor = OpenProactor(mode, options.peer_cpu);
-      return MeasureWith(options, UringNops(OrDie(proactor, "set up the ring")));
+      UringRing ring(mode, options.peer_cpu);
+      return MeasureWith(options, UringNops(*OrDie(ring.Get())));
     }
     case Engine::kLiburingC: {
       auto ring = OrDie(LiburingRing::Open(mode, options.peer_cpu));
@@ -91,8 +93,8 @@ Outcome<Measurement> MeasureStream(const Options& options) {
   auto server = Companion(options.peer_cpu, [engine = *options.engine, socket = server_socket.get()] {
     switch (engine) {
       case Engine::kUring: {
-        auto proactor = OpenProactor(RingMode::kEventDriven, 0);
-        auto stream = OrDie(UringStream::Create(OrDie(proactor, "set up the ring"), socket));
+        UringRing ring(RingMode::kEventDriven, 0);
+        auto stream = OrDie(UringStream::Create(*OrDie(ring.Get()), socket));
         OrDie(Echo(stream));
         return OrDie(stream.Close());
       }
@@ -129,9 +131,10 @@ Outcome<Measurement> MeasureDirect(const Options& options, RingMode mode) {
   if (!file) return std::unexpected(file.error());
   switch (*options.engine) {
     case Engine::kUring: {
-      auto proactor = OpenProactor(mode, 0);
-      if (!proactor) return Fail("set up the ring", proactor.error());
-      return MeasureReads(options, UringDirectReads::Create(*proactor, file->Path()));
+      UringRing ring(mode, 0);
+      const auto proactor = ring.Get();
+      if (!proactor) return std::unexpected(proactor.error());
+      return MeasureReads(options, UringDirectReads::Create(**proactor, file->Path()));
     }
     case Engine::kLiburingC: {
       auto ring = LiburingRing::Open(mode, 0);
@@ -162,11 +165,11 @@ Measurement MeasureHandoffs(const Options& options, S&& signal, Respond respond)
 Report MeasureFutexes(const Options& options) {
   switch (*options.engine) {
     case Engine::kUring: {
-      auto proactor = OpenProactor(RingMode::kEventDriven, 0);
-      Report report{.main = MeasureHandoffs(options, UringFutexSignal(OrDie(proactor, "set up the ring")),
+      UringRing ring(RingMode::kEventDriven, 0);
+      Report report{.main = MeasureHandoffs(options, UringFutexSignal(*OrDie(ring.Get())),
                                             [](HandoffWords& words) {
-                                              auto own = OpenProactor(RingMode::kEventDriven, 0);
-                                              UringFutexSignal signal(OrDie(own, "set up the ring"));
+                                              UringRing own(RingMode::kEventDriven, 0);
+                                              UringFutexSignal signal(*OrDie(own.Get()));
                                               OrDie(Respond(signal, words));
                                             }),
                     .futex2_calls = std::nullopt};
@@ -249,10 +252,17 @@ std::string_view Mechanism(Workload workload, Engine engine) {
   __builtin_trap();
 }
 
-/** Whether the error means that the kernel or the device lacks the feature under test. */
+/** Whether the error means that the device cannot poll, which only the polled reads themselves reveal. */
 bool IsUnsupported(Workload workload, int error) {
-  return (workload == Workload::kDirectReads && error == EINVAL) ||
-         (workload == Workload::kDirectReadsPolled && (error == EINVAL || error == EOPNOTSUPP));
+  return workload == Workload::kDirectReadsPolled && (error == EINVAL || error == EOPNOTSUPP);
+}
+
+/** Asks the file system itself, so that an engine cannot pass its own invalid request off as a missing feature. */
+bool SupportsDirectIoOrDie(const std::string& directory) {
+  const auto file = OrDie(ScratchFile::Create(directory));
+  if (sys::UniqueFd::Adopt(::open(file.Path(), O_RDONLY | O_DIRECT | O_CLOEXEC))) return true;
+  if (errno != EINVAL) Die({"probe direct I/O", errno});
+  return false;
 }
 
 /** Leaves the calling thread on cpu. */
@@ -357,12 +367,16 @@ int Main(int argc, char** argv) {
   const auto finish = [&](CaseStatus status, auto&& describe) {
     CaseRecord record(options.workload.case_id, *options.engine, status, std::chrono::steady_clock::now() - began);
     record.Metric("mechanism", Mechanism(workload, *options.engine));
+    if (options.engine == Engine::kLiburingC) record.Metric("unmatched_configuration", LiburingRing::kUnmatchedConfiguration);
     describe(record);
     return record.WriteTo(STDOUT_FILENO) ? EXIT_SUCCESS : EXIT_FAILURE;
   };
   if (one_node)
     return finish(CaseStatus::kSkippedSingleNuma,
                   [](CaseRecord& record) { record.Metric("reason", "both CPUs belong to one NUMA node"); });
+  if (workload == Workload::kDirectReads && !SupportsDirectIoOrDie(options.io_dir))
+    return finish(CaseStatus::kUnsupportedKernelFeature,
+                  [](CaseRecord& record) { record.Metric("reason", "the file system rejects O_DIRECT"); });
   const auto report = Run(options);
   if (report) return finish(CaseStatus::kPass, [&](CaseRecord& record) { Describe(record, *report); });
   if (!IsUnsupported(workload, report.error().error)) Die(report.error());

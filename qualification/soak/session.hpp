@@ -127,13 +127,15 @@ class Inbox {
 
 class Session {
  public:
-  Session(ProactorMode mode, const ScratchFile& store, FutexPeer& peer)
+  /** Sessions that share a store need different numbers, or stale blocks of one would pass for writes of another. */
+  Session(ProactorMode mode, const ScratchFile& store, std::uint32_t number, FutexPeer& peer)
       : proactor_(Proactor::Builder().Entries(128).Mode(mode).Build()),
         blocking_(mode.kind == ProactorModeKind::kEventDriven),
         peer_(peer),
         answered_(futex2::LoadAcquire(peer.Answer())),
         never_ready_(sys::UniqueFd::Adopt(::eventfd(0, EFD_CLOEXEC))),
         sockets_(Sockets::Create(OrDie(proactor_, "set up the ring"), {.subsystem_id = std::to_underlying(Kind::kSocket)})),
+        first_file_seq_(std::uint64_t{number} << 32),
         file_(io::DirectFile::Open(store.Path(), io::DirectAccess::kReadWrite)),
         pool_(resources::FixedBufferPool::Create(proactor_->Backend(), 1, kBufferBytes)) {
     static_cast<void>(OrDie(never_ready_, "create an event counter"));
@@ -217,7 +219,7 @@ class Session {
 
   void Advance(Offer offer) {
     for (auto& endpoint : endpoints_) AdvanceSocket(endpoint, offer);
-    if (offer == Offer::kNewWork) StartFileAccess();
+    if (offer == Offer::kNewWork || unverified_block_) StartFileAccess();
     AdvanceCancellation(offer);
     AdvanceFutex(offer);
   }
@@ -255,13 +257,15 @@ class Session {
     const auto buffer = OrDie(checkout, "take the file buffer");
     const auto bytes = std::as_writable_bytes(std::span(buffer.Data(), kBufferBytes));
     const auto round = file_accesses_ / kFileWriteEvery;
-    const bool writing = file_accesses_ % kFileWriteEvery == 0;
-    // Reads go over the blocks of earlier rounds, of which round zero has just written one.
-    const auto block = writing ? round % kBlocks : file_accesses_ * kScatter % std::min(round + 1, kBlocks);
+    const bool writing = !unverified_block_ && file_accesses_ % kFileWriteEvery == 0;
+    const auto seq = first_file_seq_ + file_accesses_;
+    // The first read of a round checks its write, and the others go over the blocks of all rounds so far.
+    const auto block =
+        writing ? round % kBlocks : unverified_block_.value_or(file_accesses_ * kScatter % std::min(round + 1, kBlocks));
     if (writing) {
       const auto payload = bytes.subspan(sizeof(FrameHeader));
-      std::ranges::fill(payload, static_cast<std::byte>(file_accesses_));
-      if (!EncodeFrame(bytes, file_accesses_, payload)) Die({"encode a block", EMSGSIZE});
+      std::ranges::fill(payload, static_cast<std::byte>(seq));
+      if (!EncodeFrame(bytes, seq, payload)) Die({"encode a block", EMSGSIZE});
       auto write = file_->PrepareWriteFixed(*pool_, buffer, kBufferBytes, block * kBufferBytes);
       Arm(Kind::kFile, OrDie(write, "prepare a direct write"));
     } else {
@@ -269,7 +273,7 @@ class Session {
       auto read = file_->PrepareReadFixed(*pool_, buffer, kBufferBytes, block * kBufferBytes);
       Arm(Kind::kFile, OrDie(read, "prepare a direct read"));
     }
-    file_access_ = FileAccess{block, writing ? std::optional(file_accesses_) : std::nullopt, buffer};
+    file_access_ = FileAccess{block, writing ? std::optional(seq) : std::nullopt, buffer};
     ++file_accesses_;
     next_file_access_ = Clock::now() + kFilePause;
   }
@@ -358,10 +362,12 @@ class Session {
     if (result != kBufferBytes) Die({"complete a file access", result < 0 ? -result : EIO});
     if (access.written_seq) {
       stored_[access.block] = access.written_seq;
+      unverified_block_ = access.block;
       ++tally_.file_writes;
     } else {
       const auto frame = DecodeFrame(std::as_bytes(std::span(access.buffer.Data(), kBufferBytes)));
       if (!frame || frame->seq != stored_[access.block]) Die({"read back the block last written", EBADMSG});
+      unverified_block_.reset();
       ++tally_.file_reads_verified;
     }
     if (auto done = pool_->CompleteInFlight(access.buffer); !done)
@@ -392,7 +398,7 @@ class Session {
       const auto& sender = endpoints_[i];
       if (sender.sending || !sender.unsent.empty() || endpoints_[i ^ 1].inbox.Verified() != sender.sent) return false;
     }
-    return !file_access_ && doomed_poll_ == PollState::kNone && !awaited_;
+    return !file_access_ && !unverified_block_ && doomed_poll_ == PollState::kNone && !awaited_;
   }
 
   Result<Proactor> proactor_;
@@ -407,9 +413,12 @@ class Session {
   Result<Sockets> sockets_;
   std::vector<Endpoint> endpoints_ = std::vector<Endpoint>(kEndpoints);
   bool closing_ = false;
+  std::uint64_t first_file_seq_;
   Result<io::DirectFile> file_;
   Result<resources::FixedBufferPool> pool_;
   std::optional<FileAccess> file_access_;
+  /** Written, but not read back yet. */
+  std::optional<std::uint64_t> unverified_block_;
   std::uint64_t file_accesses_ = 0;
   Clock::time_point next_file_access_{};
   std::array<std::optional<std::uint64_t>, kBlocks> stored_{};

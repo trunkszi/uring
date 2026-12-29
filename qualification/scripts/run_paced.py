@@ -16,6 +16,7 @@ from ledger import ENGINE, QUAL, Execution, RunContext, case_engines, load_matri
 
 SUITE_NAME = "paced"
 BASELINE = "liburing-c"
+POLLED = "paced_direct_iopoll"
 PERCENTILES = ("p50_ns", "p99_ns", "p999_ns", "p9999_ns")
 MEASURED = (*PERCENTILES, "max_ns", "throughput_ops_s", "steady_allocs")
 # io_uring_enter is how a ring works, so it is reported but not forbidden.
@@ -211,8 +212,23 @@ def compare_engines(bench: Bench) -> list[dict]:
         legs[engine].append(bench.leg(engine, f"leg{len(legs[engine]) + 1}"))
     counted = {engine: bench.leg(engine, "syscalls", counting=True) for engine in engines}
     comparable = all(leg.status == "PASS" for leg in legs[BASELINE])
-    return [engine_row(bench, engine, legs[engine], counted[engine],
-                       legs[BASELINE] if comparable and engine != BASELINE else None) for engine in engines]
+    return expose_engine_faults([
+        engine_row(bench, engine, legs[engine], counted[engine],
+                   legs[BASELINE] if comparable and engine != BASELINE else None) for engine in engines])
+
+
+def expose_engine_faults(rows: list[dict]) -> list[dict]:
+    """Fails an engine that calls a feature missing although another engine used it on the same host.
+
+    Polled reads are exempt, because epoll performs them without polling and proves nothing about it.
+    """
+    proof = [row["engine"] for row in rows if row["status"] == "PASS"]
+    if not proof or rows[0]["case_id"] == POLLED:
+        return rows
+    return [row if row["status"] != "UNSUPPORTED_KERNEL_FEATURE" else row | {
+        "status": "FAIL",
+        "metrics": row["metrics"] | {"reason": f"{', '.join(proof)} passed, but: {row['metrics']['reason']}"},
+    } for row in rows]
 
 
 def engine_row(bench: Bench, engine: str, legs: list[Leg], counted: Leg, baseline: list[Leg] | None) -> dict:
@@ -243,6 +259,8 @@ def engine_row(bench: Bench, engine: str, legs: list[Leg], counted: Leg, baselin
     if direct:
         metrics["futex2_syscalls"] = summarize(direct)
         metrics["steady_allocs"] += metrics["futex2_syscalls"]["steady_allocs"]
+    if "unmatched_configuration" in measured[0]:
+        metrics["unmatched_configuration"] = measured[0]["unmatched_configuration"]
     if baseline:
         metrics["ratio_to_liburing_c"] = paired_ratios(measured, [leg.metrics for leg in baseline])
     broken = violations(metrics["steady_allocs"], metrics["steady_extra_syscalls"])
