@@ -26,8 +26,10 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CMAKE_BUILD_PARALLEL_LEVEL: "8"
   PYTHONDONTWRITEBYTECODE: "1"
-  TRUNKSZI_VCPKG_OVERLAY_REF: "b8cfd4b96924dab2cfd8844246d87daa967da383"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "e71161bbb89bfe466f38f5deaa9a741bd93e114c"
 
+# Set the CI_RUNNER repository variable to a JSON label list such as ["self-hosted","Linux","X64","uring"]
+# to move every job to self-hosted runners; without it the jobs use the hosted image.
 jobs:
   classify:
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -64,9 +66,11 @@ jobs:
               cli_only=true
               cli_re='^(do|uring|scripts/cli/.*)$'
               docs_re='^(README.*\.md|docs/.*|.*/README\.md)$'
+              # The audit scripts decide what Tier 1 accepts, so changing them needs the native probe jobs.
+              audit_re='^scripts/cli/(probe_audit|verify_hooks)\.py$'
               while IFS= read -r -d '' path; do
                 [[ "$path" =~ $docs_re ]] || docs_only=false
-                [[ "$path" =~ $cli_re ]] || cli_only=false
+                [[ "$path" =~ $cli_re && ! "$path" =~ $audit_re ]] || cli_only=false
               done < "$paths"
               if [[ "$docs_only" == true || "$cli_only" == true ]]; then
                 run_cpp=false
@@ -205,8 +209,8 @@ jobs:
           fi
           ./do build --list --preset clang-glibc-debug
 
+      # Tier 1 is static, so every selected toolchain runs it on hosted and self-hosted runners alike.
       - name: Verify native probes
-        if: needs.classify.outputs.full_suite == 'true'
         run: ./do verify all --preset "${{ matrix.toolchain }}-debug" --all
 
       - name: Verify installed CMake package consumer

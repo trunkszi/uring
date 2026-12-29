@@ -68,6 +68,8 @@ def uring_verify_hook(request: VerifyRequest) -> VerifyGateResult:
                 f"Tier 2 gate '{gate}' requires a hardware PMU or gem5 runner "
                 "and is not implemented in static probe mode"
             )
+        if gate not in _TIER2_GATES:
+            raise ValueError(f"{_RUNNER} only runs {', '.join(sorted(_TIER2_GATES))}")
         if selection and selection != (_RUNNER,):
             raise ValueError(f"Select {_RUNNER} for native runner execution")
         targets = (_RUNNER, *(target for target in probes if target == "uring_probes"))
@@ -105,7 +107,12 @@ def uring_verify_hook(request: VerifyRequest) -> VerifyGateResult:
         executable = ninja_executable_map(request.build_dir).get(_RUNNER)
         if executable is None or not executable.is_file():
             raise ValueError(f"Missing native verification runner: {_RUNNER}")
-        request.out.run_command([executable, gate, *request.extra_args])
+        pinning = (
+            ("--core", str(request.core))
+            if gate == "pmu-gate" and "--core" not in request.extra_args
+            else ()
+        )
+        request.out.run_command([executable, gate, *pinning, *request.extra_args])
         return VerifyGateResult(
             gate, request.preset, str(request.build_dir), artifacts=(str(executable),)
         )

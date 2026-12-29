@@ -1,7 +1,9 @@
 """Audit native probe object files with LLVM binary utilities or invoke uring_verify."""
 
+import json
 import math
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -17,6 +19,8 @@ FORBIDDEN_SYMBOL_PATTERNS = (
     "_ZTI",
 )
 FORBIDDEN_SECTION_PATTERNS = (".gcc_except_table",)
+SOFT_DIVISION = {"__udivti3", "__divti3", "__umodti3", "__modti3", "__udivmodti4"}
+COLD_SECTION = ".text.unlikely"
 
 
 def _resolve_llvm_tool(name: str) -> str:
@@ -66,6 +70,26 @@ ABI_PROBES_BY_TARGET = {
     "uring_probes": {"proactor_token_pack_probe"},
 }
 ABI_LEAF_PROBES = set().union(*ABI_PROBES_BY_TARGET.values())
+# Every argument and result of these probes travels in registers, so their IR signature has no memory operand.
+REGISTER_VALUE_PROBES = {
+    "abi_cqe_echo",
+    "t2_generation_delta",
+    "t2_key_pair",
+    "t2_completion_pair",
+    "t2_fsm_next",
+    "OpsAddressValue",
+    "futex_ref_echo",
+    "proactor_token_pack_probe",
+    "proactor_fsm_step_probe",
+}
+BRANCHLESS_PROBES = ABI_LEAF_PROBES | {"proactor_sqe_encode_probe"}
+# Their flag tests stay below bit 31 and must encode as imm32 instead of a 64-bit mask load.
+LOW_FLAG_PROBES = ABI_LEAF_PROBES | {
+    "operation_slab_complete_probe",
+    "buffer_ring_lease_probe",
+}
+# Process entry and invariant failure are not hot paths.
+COLD_PROBES = {"main", "invariant_panic_probe"}
 
 
 # Ceilings allow compiler/native-CPU variation while rejecting order-of-magnitude regressions.
@@ -79,6 +103,15 @@ MCA_RTHROUGHPUT_BUDGETS.update(
         "proactor_cq_reap_probe": 64.0,
         "proactor_static_dispatch_probe": 48.0,
         "proactor_fsm_step_probe": 32.0,
+        "operation_slab_allocate_probe": 16.0,
+        "operation_slab_complete_probe": 48.0,
+        "deferred_queue_enqueue_probe": 16.0,
+        "deferred_queue_pop_probe": 16.0,
+        "sq_cursor_reserve_probe": 20.0,
+        "buffer_ring_lease_probe": 40.0,
+        "route_dispatch_probe": 12.0,
+        "fixed_buffer_acquire_probe": 20.0,
+        "fixed_buffer_recycle_probe": 20.0,
         "t2_advance": 16.0,
         "t2_retire": 12.0,
         "t2_token_roundtrip": 12.0,
@@ -103,11 +136,7 @@ def parse_disassembly(disassembly: str) -> dict[str, list[str]]:
             current = functions.setdefault(symbol[1], [])
             continue
         relocation = re.search(r"R_X86_64_(?:PLT32|PC32)\s+(\S+)", line)
-        if (
-            relocation
-            and current
-            and current[-1].split()[0] in {"jmp", "call", "callq"}
-        ):
+        if relocation and current and re.match(r"(?:j\w+|callq?)\b", current[-1]):
             target = re.sub(r"[-+]0x[0-9a-fA-F]+$", "", relocation[1])
             current[-1] = current[-1].split()[0] + " " + target
             continue
@@ -121,6 +150,21 @@ def parse_disassembly(disassembly: str) -> dict[str, list[str]]:
     if not functions or not any(functions.values()):
         raise RuntimeError("No instructions found in probe disassembly")
     return functions
+
+
+def _is_hot(symbol: str) -> bool:
+    return not symbol.startswith("_Z") and symbol not in COLD_PROBES
+
+
+def _leaves_function(name: str, instruction: str) -> bool:
+    """Whether a jump targets another symbol, a register or memory."""
+    jump = re.match(r"j\w+\s+(.*)$", instruction)
+    if not jump:
+        return False
+    local = re.fullmatch(
+        r"(?:0x)?[0-9a-fA-F]+(?:\s+<([^>+]+)(?:\+0x[0-9a-fA-F]+)?>)?", jump[1]
+    )
+    return local is None or local[1] not in {None, name}
 
 
 def _indirect_call(instruction: str) -> bool:
@@ -144,6 +188,10 @@ def audit_abi(functions: dict[str, list[str]], out, obj: str) -> None:
                 raise RuntimeError(
                     f"Call in register-only ABI probe {name} ({obj}): {instruction}"
                 )
+            if _leaves_function(name, instruction):
+                raise RuntimeError(
+                    f"Tail jump leaves register-only ABI probe {name} ({obj}): {instruction}"
+                )
         rows.append([obj, name, str(len(instructions)), "register-only"])
     out.table("ABI verification", ["Object", "Leaf probe", "Instructions", "ABI"], rows)
 
@@ -166,9 +214,19 @@ def audit_instructions(functions: dict[str, list[str]], out, obj: str) -> None:
                 "idivw",
                 "idivl",
                 "idivq",
-            }:
+            } or SOFT_DIVISION.intersection(instruction.split()[1:]):
+                raise RuntimeError(f"Integer division in {name} ({obj}): {instruction}")
+            if (
+                name in BRANCHLESS_PROBES
+                and mnemonic.startswith("j")
+                and mnemonic != "jmp"
+            ):
                 raise RuntimeError(
-                    f"Hardware division in {name} ({obj}): {instruction}"
+                    f"Conditional branch in branch-free {name} ({obj}): {instruction}"
+                )
+            if name in LOW_FLAG_PROBES and mnemonic.startswith("movabs"):
+                raise RuntimeError(
+                    f"64-bit immediate in low-flag {name} ({obj}): {instruction}"
                 )
             if (leaf or "static_dispatch" in name) and _indirect_call(instruction):
                 raise RuntimeError(f"Indirect call in {name} ({obj}): {instruction}")
@@ -181,6 +239,163 @@ def audit_instructions(functions: dict[str, list[str]], out, obj: str) -> None:
         ["Object", "Instructions", "Branches", "Calls", "Syscalls"],
         [[obj, str(total), str(branches), str(calls), str(syscalls)]],
     )
+
+
+def audit_sections(readobj: str, symbols: list[str], out, obj: str) -> None:
+    """Keep invariant failure out of the hot instruction stream and hot probes out of the cold one."""
+    sections = {
+        match[1]: match[2]
+        for match in re.finditer(
+            r"^\s*Symbol \{\s*Name: (\S+).*?^\s*Section: (\S+)",
+            readobj,
+            re.MULTILINE | re.DOTALL,
+        )
+    }
+    rows = []
+    for name in symbols:
+        cold = name == "invariant_panic_probe" or name.startswith("_ZN5uring3sys5Panic")
+        if not cold and not _is_hot(name):
+            continue
+        section = sections.get(name)
+        if section is None:
+            raise RuntimeError(f"No ELF section recorded for {name} ({obj})")
+        if section.startswith(COLD_SECTION) != (cold or name.endswith(".cold")):
+            raise RuntimeError(
+                f"{'Cold' if cold else 'Hot'} symbol {name} ({obj}) is placed in {section}"
+            )
+        rows.append([obj, name, "cold" if cold else "hot", section])
+    out.table("Section placement", ["Object", "Symbol", "Path", "Section"], rows)
+
+
+def _load_compile_commands(build_dir: Path) -> dict[Path, tuple[Path, list[str]]]:
+    database = build_dir / "compile_commands.json"
+    if not database.is_file():
+        raise ValueError(f"LLVM IR audit needs {database}; reconfigure the preset")
+    commands = {}
+    for entry in json.loads(database.read_text()):
+        arguments = entry.get("arguments") or shlex.split(entry["command"])
+        output = entry.get("output") or arguments[arguments.index("-o") + 1]
+        directory = Path(entry["directory"])
+        commands[(directory / output).resolve()] = (directory, arguments)
+    return commands
+
+
+def emit_llvm_ir(obj: Path, commands: dict[Path, tuple[Path, list[str]]]) -> str:
+    """Lower the object's own translation unit to IR, reusing the listing until the object is rebuilt."""
+    if obj.resolve() not in commands:
+        raise RuntimeError(f"No compile command produces probe object {obj}")
+    listing = obj.with_name(f"{obj.name}.ll")
+    if not listing.is_file() or listing.stat().st_mtime_ns < obj.stat().st_mtime_ns:
+        directory, original = commands[obj.resolve()]
+        arguments = list(original)
+        output = arguments.index("-o")
+        del arguments[output : output + 2]
+        arguments = [argument for argument in arguments if argument != "-c"]
+        partial = listing.with_name(f"{listing.name}.tmp")
+        capture(
+            [*arguments, "-g0", "-S", "-emit-llvm", "-o", partial.resolve()],
+            cwd=directory,
+        )
+        partial.replace(listing)
+    return listing.read_text()
+
+
+def parse_llvm_ir(ir: str) -> dict[str, tuple[str, list[str], bool]]:
+    """Map each defined function to its signature, body and cold attribute."""
+    cold_groups = {
+        match[1]
+        for match in re.finditer(r"^attributes (#\d+) = \{(.*)\}$", ir, re.MULTILINE)
+        if "cold" in match[2].split()
+    }
+    functions = {}
+    for match in re.finditer(
+        r'^define ([^\n]*?@"?([\w.$]+)"?\([^\n]*)\{\n(.*?)^\}',
+        ir,
+        re.MULTILINE | re.DOTALL,
+    ):
+        signature, name, body = match.groups()
+        cold = not cold_groups.isdisjoint(re.findall(r"#\d+", signature))
+        functions[name] = (signature, body.splitlines(), cold)
+    if not functions:
+        raise RuntimeError("No function definitions found in probe LLVM IR")
+    return functions
+
+
+def audit_ir(ir: str, symbols: list[str], out, obj: str) -> None:
+    functions = parse_llvm_ir(ir)
+    rows = []
+    for probe in filter(_is_hot, symbols):
+        if probe.endswith(".cold"):
+            continue
+        if probe not in functions:
+            raise RuntimeError(f"Probe {probe} ({obj}) has no LLVM IR definition")
+        signature = functions[probe][0]
+        forbidden = {"sret", "byval"}
+        if probe in REGISTER_VALUE_PROBES:
+            forbidden.add("ptr")
+        lowered = forbidden.intersection(re.findall(r"[a-z_]\w*", signature))
+        if lowered:
+            raise RuntimeError(
+                f"{probe} ({obj}) passes values through memory ({', '.join(sorted(lowered))}): {signature}"
+            )
+        # Inlining decisions must not hide arithmetic in a local callee; cold failure paths are exempt.
+        pending = [probe]
+        reached = {probe}
+        while pending:
+            name = pending.pop()
+            for line in functions[name][1]:
+                division = re.match(r"\s*%\S+ = (udiv|sdiv|urem|srem)\b", line)
+                if division:
+                    raise RuntimeError(
+                        f"IR {division[1]} in {name} reached from {probe} ({obj}): {line.strip()}"
+                    )
+                for callee in re.findall(r'\bcall\b.*?@"?([\w.$]+)"?\(', line):
+                    if (
+                        callee in functions
+                        and callee not in reached
+                        and not functions[callee][2]
+                    ):
+                        reached.add(callee)
+                        pending.append(callee)
+        rows.append(
+            [
+                obj,
+                probe,
+                "register-only" if probe in REGISTER_VALUE_PROBES else "no sret/byval",
+                str(len(reached)),
+            ]
+        )
+    out.table(
+        "LLVM IR audit (zero udiv/sdiv/urem/srem)",
+        ["Object", "Probe", "Signature", "Functions"],
+        rows,
+    )
+
+
+def _mca_bottleneck(report: str, obj: str) -> str:
+    if "No resource or data dependency bottlenecks discovered." in report:
+        return "none"
+    pressures = re.findall(
+        r"^\s*-?\s*(Resource Pressure|Register Dependencies|Memory Dependencies)\s+\[\s*([0-9.]+)%\s*\]",
+        report,
+        re.MULTILINE,
+    )
+    if not pressures:
+        raise RuntimeError(f"Missing llvm-mca bottleneck analysis for {obj}")
+    name, share = max(pressures, key=lambda pressure: float(pressure[1]))
+    return f"{name} {share}%"
+
+
+def _reject_unknown_cpu(stderr: str | None, cpu: str) -> None:
+    # A substituted scheduling model would report plausible numbers for the wrong core.
+    if re.search(
+        r"not a recognized processor|(?:unknown|unsupported|unrecognized).*?cpu",
+        stderr or "",
+        re.IGNORECASE,
+    ):
+        raise RuntimeError(
+            f"llvm-mca does not support required CPU {cpu}; install the pinned LLVM toolchain"
+        )
 
 
 def _mca_metrics(instructions: list[str], obj: str, cpu: str) -> tuple[list[str], str]:
@@ -197,24 +412,22 @@ def _mca_metrics(instructions: list[str], obj: str, cpu: str) -> tuple[list[str]
     assembly.append(".Lmca_target:")
     try:
         result = subprocess.run(
-            [_resolve_llvm_tool("llvm-mca"), f"--mcpu={cpu}"],
+            [
+                _resolve_llvm_tool("llvm-mca"),
+                "--bottleneck-analysis",
+                f"--mcpu={cpu}",
+            ],
             input="\n".join(assembly) + "\n",
             text=True,
             capture_output=True,
             check=True,
         )
     except subprocess.CalledProcessError as error:
-        if cpu != "native" and re.search(
-            r"(?:unknown|unsupported|unrecognized).*?(?:mcpu|cpu)",
-            error.stderr or "",
-            re.IGNORECASE,
-        ):
-            return _mca_metrics(instructions, obj, "native")
+        _reject_unknown_cpu(error.stderr, cpu)
         raise RuntimeError(
             f"llvm-mca rejected {obj} on {cpu}: {error.stderr}"
         ) from error
-    if "not a recognized processor" in getattr(result, "stderr", ""):
-        raise RuntimeError(f"llvm-mca does not support required CPU {cpu}")
+    _reject_unknown_cpu(getattr(result, "stderr", ""), cpu)
     metrics = []
     for key in ("Instructions", "Total Cycles", "Total uOps", "Block RThroughput"):
         match = re.search(rf"^{key}:\s+([0-9.]+)\s*$", result.stdout, re.MULTILINE)
@@ -226,7 +439,7 @@ def _mca_metrics(instructions: list[str], obj: str, cpu: str) -> tuple[list[str]
                 f"Invalid llvm-mca throughput/metric '{key}' for {obj}: {value}"
             )
         metrics.append(match[1])
-    return metrics, cpu
+    return metrics, _mca_bottleneck(result.stdout, obj)
 
 
 def audit_mca(
@@ -263,18 +476,20 @@ def audit_mca(
             or "syscall" in name
             or "atomic" in name
             or name.startswith("_ZN5uring3sys5Panic")
+            else 48.0
+            if "OperationSlab" in name
             else 24.0,
         )
         # Clang stays <=16 on these CPUs; GCC emits 23.8 on Zen4/5 and 25.5 on Sapphire Rapids.
         if gcc and name == "t2_advance":
             budget = 28.0
         for cpu in MCA_CPUS:
-            metrics, modeled_cpu = _mca_metrics(modeled, f"{obj}:{name}", cpu)
+            metrics, bottleneck = _mca_metrics(modeled, f"{obj}:{name}", cpu)
             if float(metrics[3]) > budget:
                 raise RuntimeError(
                     f"MCA budget exceeded for {name} ({obj}) on {cpu}: {metrics[3]} > {budget}"
                 )
-            rows.append([obj, name, modeled_cpu, *metrics, str(budget)])
+            rows.append([obj, name, cpu, *metrics, str(budget), bottleneck])
     out.table(
         "llvm-mca throughput (per symbol and target CPU, linear stream)",
         [
@@ -286,6 +501,7 @@ def audit_mca(
             "Total uOps",
             "Block RThroughput",
             "Budget",
+            "Bottleneck",
         ],
         rows,
     )
@@ -329,7 +545,16 @@ def audit_probe_objects(
         _read_cmake_cache_value(build_dir / "CMakeCache.txt", "CMAKE_CXX_COMPILER")
         or ""
     )
-    gcc = Path(compiler).name.endswith("g++")
+    compiler_name = Path(compiler).name
+    gcc = compiler_name.endswith("g++") and "clang" not in compiler_name
+    commands = {}
+    if gate in {"all", "abi-check"}:
+        if gcc:
+            out.info(
+                f"LLVM IR audit does not apply to {compiler_name}; machine code gates still run"
+            )
+        else:
+            commands = _load_compile_commands(build_dir)
     for obj in objects:
         header = obj.read_bytes()[:4]
         if header != b"\x7fELF":
@@ -384,6 +609,10 @@ def audit_probe_objects(
             functions = parse_disassembly(objdump_out)
             found_abi.update(name for name in defined_symbols if functions.get(name))
             audit_disassembly(functions, out, rel_obj, gate, gcc=gcc)
+        if gate in {"all", "asm-check"}:
+            audit_sections(readobj_out, defined_symbols, out, rel_obj)
+        if gate in {"all", "abi-check"} and not gcc:
+            audit_ir(emit_llvm_ir(obj, commands), defined_symbols, out, rel_obj)
         rows.append(
             [
                 rel_obj,

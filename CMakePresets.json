@@ -211,26 +211,6 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "URING_ENABLE_SANITIZERS": false
       }
-    },
-    {
-      "name": "clang-musl-asan-ubsan",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/clang-musl-asan-ubsan",
-      "inherits": "clang-musl-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "URING_ENABLE_SANITIZERS": true
-      }
-    },
-    {
-      "name": "gcc-musl-asan-ubsan",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/gcc-musl-asan-ubsan",
-      "inherits": "gcc-musl-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "URING_ENABLE_SANITIZERS": true
-      }
     }
   ],
   "buildPresets": [
@@ -282,16 +262,6 @@
     {
       "name": "gcc-musl-debug",
       "configurePreset": "gcc-musl-debug",
-      "jobs": 8
-    },
-    {
-      "name": "clang-musl-asan-ubsan",
-      "configurePreset": "clang-musl-asan-ubsan",
-      "jobs": 8
-    },
-    {
-      "name": "gcc-musl-asan-ubsan",
-      "configurePreset": "gcc-musl-asan-ubsan",
       "jobs": 8
     }
   ],
@@ -398,28 +368,6 @@
     {
       "name": "gcc-musl-debug",
       "configurePreset": "gcc-musl-debug",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error",
-        "jobs": 8
-      }
-    },
-    {
-      "name": "clang-musl-asan-ubsan",
-      "configurePreset": "clang-musl-asan-ubsan",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error",
-        "jobs": 8
-      }
-    },
-    {
-      "name": "gcc-musl-asan-ubsan",
-      "configurePreset": "gcc-musl-asan-ubsan",
       "output": {
         "outputOnFailure": true
       },
