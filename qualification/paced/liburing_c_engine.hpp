@@ -25,7 +25,11 @@ namespace uring::qual::paced {
 /** A C ring with its own count of unfinished requests. */
 class LiburingRing {
  public:
-  /** Uses the setup flags that Proactor negotiates for the same mode. */
+  /** What still differs from the ring of the uring engine. */
+  static constexpr const char* kUnmatchedConfiguration =
+      "no IORING_SETUP_NO_SQARRAY, because liburing 2.5 always writes the submission index array";
+
+  /** Uses the setup flags that Proactor negotiates for the same mode, except for kUnmatchedConfiguration. */
   [[nodiscard]] static Outcome<LiburingRing> Open(RingMode mode, unsigned sq_cpu) noexcept {
     io_uring_params params{};
     params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_SUBMIT_ALL;
@@ -78,6 +82,26 @@ class LiburingRing {
     }
     io_uring_cq_advance(ring_.get(), count);
     return outcome;
+  }
+
+  /**
+   * Submits staged entries and sleeps until every request has completed. io_uring_submit_and_wait of liburing 2.5
+   * cannot pass NO_IOWAIT, which the uring engine sets.
+   */
+  template <class Handle>
+  [[nodiscard]] Outcome<void> Finish(Handle&& handle) noexcept {
+    auto& queue = ring_->sq;
+    unsigned flags = IORING_ENTER_GETEVENTS | IORING_ENTER_REGISTERED_RING;
+    if ((ring_->features & abi::kFeatNoIowait) != 0) flags |= abi::kEnterNoIowait;
+    while (in_flight_ != 0) {
+      queue.sqe_head = queue.sqe_tail;
+      io_uring_smp_store_release(queue.ktail, queue.sqe_tail);
+      const unsigned staged = queue.sqe_tail - io_uring_smp_load_acquire(queue.khead);
+      const int result = io_uring_enter2(static_cast<unsigned>(ring_->enter_ring_fd), staged, in_flight_, flags, nullptr, 0);
+      if (result < 0 && result != -EINTR) return Fail("wait on the C ring", -result);
+      if (auto ticked = Tick(handle); !ticked) return ticked;
+    }
+    return {};
   }
 
   /** Delivers completions until no request is left. */
@@ -340,16 +364,12 @@ class LiburingFutexSignal {
     if (wake != nullptr && !Stage(abi::kOpFutexWake, *wake, 1)) return Fail("stage a futex wake-up", EBUSY);
     do {
       if (!Stage(abi::kOpFutexWait, wait, seen)) return Fail("stage a futex wait", EBUSY);
-      while (ring_.InFlight() != 0) {
-        const int result = io_uring_submit_and_wait(ring_.Raw(), ring_.InFlight());
-        if (result < 0 && result != -EINTR) return Fail("wait on the C ring", -result);
-        const auto ticked = ring_.Tick([](const io_uring_cqe& completion) noexcept -> Outcome<void> {
-          // EAGAIN: the word changed before the kernel could queue the waiter.
-          if (completion.res < 0 && completion.res != -EAGAIN) return Fail("complete a futex operation", -completion.res);
-          return {};
-        });
-        if (!ticked) return ticked;
-      }
+      const auto finished = ring_.Finish([](const io_uring_cqe& completion) noexcept -> Outcome<void> {
+        // EAGAIN: the word changed before the kernel could queue the waiter.
+        if (completion.res < 0 && completion.res != -EAGAIN) return Fail("complete a futex operation", -completion.res);
+        return {};
+      });
+      if (!finished) return finished;
     } while (futex2::LoadAcquire(wait) == seen);
     return {};
   }

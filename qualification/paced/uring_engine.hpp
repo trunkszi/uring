@@ -18,20 +18,36 @@
 
 /** Engines built on this repository's library. The caller owns the ring and keeps it alive. */
 namespace uring::qual::paced {
-[[nodiscard]] inline Result<Proactor> OpenProactor(RingMode mode, unsigned sq_cpu) noexcept {
-  const auto selected = [&] noexcept {
+/** A ring for the thread that creates it, because the registered descriptor is valid only there. */
+class UringRing {
+ public:
+  UringRing(RingMode mode, unsigned sq_cpu) noexcept
+      : proactor_(Proactor::Builder().Entries(kRingEntries).Mode(Select(mode, sq_cpu)).Build()) {
+    if (proactor_) registered_ = proactor_->Backend().RegisterRingFd();
+  }
+
+  [[nodiscard]] Outcome<Proactor*> Get() noexcept {
+    if (!proactor_) return Fail("set up the ring", proactor_.error());
+    if (!registered_) return Fail("register the ring", registered_.error());
+    return &*proactor_;
+  }
+
+ private:
+  [[nodiscard]] static ProactorMode Select(RingMode mode, unsigned sq_cpu) noexcept {
     switch (mode) {
       case RingMode::kEventDriven:
-        return ProactorMode::EventDriven();
+        return ProactorMode::EventDriven({.no_iowait = true});
       case RingMode::kSqPoll:
         return ProactorMode::SqPoll({.thread_idle_ms = kSqThreadIdleMs, .thread_cpu = sq_cpu});
       case RingMode::kIoPoll:
         return ProactorMode::IoPoll();
     }
     __builtin_trap();
-  }();
-  return Proactor::Builder().Entries(kRingEntries).Mode(selected).Build();
-}
+  }
+
+  Result<Proactor> proactor_;
+  Result<void> registered_;
+};
 
 namespace detail {
 enum class Route : std::uint8_t { kOperation = 1, kReceive = 2, kSend = 3 };

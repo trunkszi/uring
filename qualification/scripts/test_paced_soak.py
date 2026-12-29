@@ -1,6 +1,7 @@
 """Offline tests of the paced and soak verdicts. Child processes are replaced by their output."""
 
 import json
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,9 @@ C2C_REPORT = """\
 """
 
 
+PERF = {"available": True, "path": "perf", "detail": ""}
+
+
 @pytest.fixture
 def ctx(tmp_path):
     return ledger.RunContext("quick", tmp_path)
@@ -76,6 +80,7 @@ def children(monkeypatch):
         def run(ctx, name, argv, *, timeout_s, env=None, cwd=None):
             argv = [str(arg) for arg in argv]
             code, output = answer(argv)
+            assert ("LD_PRELOAD" in (env or {})) == ("--count-syscalls" in argv)
             if "--count-syscalls" in argv:
                 calls = CALLS | {"fcntl": int("--neg-inject-syscall" in argv)}
                 Path(env["QUAL_SYSCALL_COUNT_FILE"]).write_text(json.dumps(calls))
@@ -93,7 +98,7 @@ def printed(case_id, engine="uring", status="PASS", **metrics):
 
 def paced_answer(status="PASS", **changes):
     def answer(argv):
-        option = dict(zip(argv, argv[1:], strict=False))
+        option = dict(pairwise(argv))
         metrics = LEG | changes | ({"steady_allocs": 1} if "--neg-inject-alloc" in argv else {})
         return 0, printed(option["--workload"], option["--engine"], status, **metrics)
 
@@ -111,6 +116,14 @@ def soak_row(status, **metrics):
 
 
 # --- paced ---
+
+
+def by_engine(**answers):
+    """Answers for some engines, and clean legs for the others."""
+    def answer(argv):
+        return answers.get(argv[argv.index("--engine") + 1].replace("-", "_"), paced_answer())(argv)
+
+    return answer
 
 
 def test_clean_legs_pass_for_every_engine(ctx, children):
@@ -131,6 +144,42 @@ def test_steady_allocation_fails_the_case(ctx, children):
     assert "heap allocations" in rows[0]["metrics"]["reason"]
 
 
+def test_direct_futex_allocation_fails(ctx, children):
+    direct = {f"futex2_{name}": LEG[name] for name in run_paced.MEASURED}
+    children(by_engine(uring=paced_answer(**direct)))
+    bench = paced_bench(ctx, "paced_futex2_same_ccx")
+    assert {row["status"] for row in run_paced.compare_engines(bench)} == {"PASS"}
+    children(by_engine(uring=paced_answer(**direct | {"futex2_steady_allocs": 1})))
+    row = run_paced.compare_engines(bench)[0]
+    # Two latency legs measure the direct calls.
+    assert (row["status"], row["metrics"]["steady_allocs"]) == ("FAIL", 2)
+
+
+def test_ratio_divides_by_the_c_engine(ctx, children):
+    children(by_engine(uring=paced_answer(p99_ns=50),
+                       liburing_c=paced_answer(unmatched_configuration="no flag")))
+    uring, baseline, epoll = (row["metrics"] for row in run_paced.compare_engines(paced_bench(ctx, NOP)))
+    assert (uring["ratio_to_liburing_c"]["p99_ns"], epoll["ratio_to_liburing_c"]["p99_ns"]) == (0.25, 1)
+    assert baseline["unmatched_configuration"] == "no flag"
+
+
+def test_legs_must_agree_on_the_status(ctx, children):
+    missing = paced_answer("UNSUPPORTED_KERNEL_FEATURE", reason="no polling")
+    children(lambda argv: (missing if "--count-syscalls" in argv else paced_answer())(argv))
+    rows = run_paced.compare_engines(paced_bench(ctx, IOPOLL))
+    assert {row["status"] for row in rows} == {"FAIL"}
+
+
+@pytest.mark.parametrize(("case_id", "status"), [
+    ("paced_direct_fixed_io", "FAIL"), (IOPOLL, "UNSUPPORTED_KERNEL_FEATURE")])
+def test_lone_missing_feature_is_an_engine_fault(ctx, children, case_id, status):
+    children(by_engine(uring=paced_answer("UNSUPPORTED_KERNEL_FEATURE", reason="Invalid argument")))
+    rows = run_paced.compare_engines(paced_bench(ctx, case_id))
+    ledger.validate_record(rows[0])
+    assert [row["status"] for row in rows] == [status, "PASS", "PASS"]
+    assert "Invalid argument" in rows[0]["metrics"]["reason"]
+
+
 @pytest.mark.parametrize("name", run_paced.FORBIDDEN_CALLS)
 def test_steady_syscall_fails_the_case(ctx, children, monkeypatch, name):
     monkeypatch.setitem(CALLS, name, 1)
@@ -142,7 +191,8 @@ def test_steady_syscall_fails_the_case(ctx, children, monkeypatch, name):
 
 
 @pytest.mark.parametrize(("case_id", "status"), [
-    (IOPOLL, "UNSUPPORTED_KERNEL_FEATURE"), (CROSS_NUMA, "SKIPPED_SINGLE_NUMA")])
+    (IOPOLL, "UNSUPPORTED_KERNEL_FEATURE"), ("paced_direct_fixed_io", "UNSUPPORTED_KERNEL_FEATURE"),
+    (CROSS_NUMA, "SKIPPED_SINGLE_NUMA")])
 def test_host_limits_keep_their_status(ctx, children, case_id, status):
     children(paced_answer(status, reason="host limit"))
     row = run_paced.compare_engines(paced_bench(ctx, case_id))[0]
@@ -222,7 +272,8 @@ def test_c2c_report_locates_shared_words():
      {}, "no HITM"),
     (" 0x0     0       1      0x5916a1a4b2d1", "0x40     0       1      0x5916a1a4b2d1", {},
      "false sharing beside the request word"),
-    ("", "", {"request_address": "0x1000", "answer_address": "0x2000"}, "missed the load"),
+    ("", "", {"request_address": "0x1000", "answer_address": "0x2000"}, "the request or answer word"),
+    ("", "", {"answer_address": "0x2000"}, "the answer word"),
     ("", "", {"futex_handoffs": 0}, "did not run")])
 def test_contention_verdict_names_the_problem(old, new, work, reason):
     problem = run_soak.judge_contention(run_soak.parse_c2c_report(C2C_REPORT.replace(old, new)), WORK | work)
@@ -236,18 +287,28 @@ def test_inconsistent_c2c_report_is_rejected(text):
         run_soak.parse_c2c_report(text)
 
 
+@pytest.mark.parametrize(("trial", "status"), [
+    ((255, "Consider adjusting /proc/sys/kernel/perf_event_paranoid setting\n"), "UNAVAILABLE"),
+    ((1, "failed to open the data file\n"), "FAIL"),
+    ((None, "Permission denied\n"), "FAIL")])
+def test_only_a_denied_perf_is_unavailable(ctx, children, trial, status):
+    children(lambda argv: trial)
+    row = run_soak.audit_contention(ctx, Path("bin"), PERF, [0, 1], [8, 9])
+    ledger.validate_record(row)
+    assert (row["status"], row["command"].split()[-1]) == (status, "true")
+
+
 @pytest.mark.parametrize(("record", "report", "status"), [
     ((0, printed(run_soak.CONTENTION, **WORK)), (0, C2C_REPORT), "PASS"),
-    ((255, "Access to performance monitoring is limited: perf_event_paranoid\n"), None, "UNAVAILABLE"),
-    ((1, printed(run_soak.CONTENTION, **WORK) + "Permission denied\n"), None, "FAIL"),
+    ((1, "c2c_workload: cannot set up the ring: Operation not permitted\n"), None, "FAIL"),
+    ((255, "Failed to collect 'ibs_op//' for the workload: Permission denied\n"), None, "FAIL"),
     ((None, ""), None, "FAIL"),
     ((0, printed(run_soak.CONTENTION, **WORK)), (0, "nothing"), "FAIL"),
     ((0, ""), (0, C2C_REPORT), "FAIL"),
-    ((0, printed(run_soak.CONTENTION, **WORK)), (1, ""), "FAIL")])
+    ((0, printed(run_soak.CONTENTION, **WORK)), (1, C2C_REPORT), "FAIL")])
 def test_c2c_audit_status(ctx, children, record, report, status):
-    children(lambda argv: record if "record" in argv else report)
-    perf = {"available": True, "path": "perf", "detail": ""}
-    row = run_soak.audit_contention(ctx, Path("bin"), perf, [0, 1], [8, 9])
+    children(lambda argv: report if "report" in argv else (0, "") if argv[-1] == "true" else record)
+    row = run_soak.audit_contention(ctx, Path("bin"), PERF, [0, 1], [8, 9])
     ledger.validate_record(row)
     assert row["status"] == status
 
@@ -273,13 +334,12 @@ def test_mixed_soak_needs_its_own_record(ctx, children, code, output, status):
     assert (row["case_id"], row["status"]) == (run_soak.MIXED, status)
 
 
-@pytest.mark.parametrize("missed", ["descriptor", "mapping", None])
-def test_leak_control_needs_both_kinds(missed):
-    rows = {"descriptor": soak_row("NEG_CAUGHT", fd_growth=20),
-            "mapping": soak_row("NEG_CAUGHT", mapping_growth=20)}
+@pytest.mark.parametrize("missed", [*run_soak.LEAKS, None])
+def test_leak_control_needs_every_kind(missed):
+    rows = {kind: soak_row("NEG_CAUGHT", cycles=20) for kind in run_soak.LEAKS}
     if missed:
         rows[missed] = soak_row("FAIL", reason="no leak at the end")
-    merged = run_soak.merge_controls(rows["descriptor"], rows["mapping"])
+    merged = run_soak.merge_controls(rows)
     assert merged["status"] == ("FAIL" if missed else "NEG_CAUGHT")
     if missed:
         assert merged["metrics"]["reason"] == f"{missed}: FAIL no leak at the end"
@@ -289,16 +349,18 @@ def test_soak_suite_covers_the_matrix(ctx, children, monkeypatch):
     def answer(argv):
         if "c2c" in argv:
             return (0, printed(run_soak.CONTENTION, **WORK)) if "record" in argv else (0, C2C_REPORT)
-        leaking = any(arg.startswith("--neg-leak-") for arg in argv)
-        return 0, printed(run_soak.NEGATIVE if leaking else run_soak.MIXED,
-                          status="NEG_CAUGHT" if leaking else "PASS", cycles=1)
+        leaks = [arg for arg in argv if arg.startswith("--neg-leak-")]
+        return 0, (printed(run_soak.NEGATIVE, status="NEG_CAUGHT", leaked=leaks) if leaks
+                   else printed(run_soak.MIXED, cycles=1))
 
     children(answer)
     monkeypatch.setattr(ledger.RunContext, "build", lambda ctx, profile, *targets: Path("bin"))
-    monkeypatch.setattr(prepare_host, "probe_perf", lambda: {"available": True, "path": "perf", "detail": ""})
+    monkeypatch.setattr(prepare_host, "probe_perf", lambda: PERF)
     monkeypatch.setattr(run_soak, "core_groups", lambda: ([[0, 1], [8, 9]], [[0, 1, 8, 9]]))
     rows = run_soak.run_suite(ctx)
     assert [(row["case_id"], row["status"]) for row in rows] == [
         (run_soak.CONTENTION, "PASS"), (run_soak.MIXED, "PASS"), (run_soak.NEGATIVE, "NEG_CAUGHT")]
+    assert [rows[2]["metrics"][kind]["leaked"] for kind in ("fd", "mmap", "anon")] == [
+        ["--neg-leak-fd"], ["--neg-leak-mmap"], ["--neg-leak-anon"]]
     monkeypatch.setattr(run_soak, "core_groups", lambda: ([[0, 1, 2]], [[0, 1, 2]]))
     assert {row["status"] for row in run_soak.run_suite(ctx)} == {"UNAVAILABLE"}

@@ -18,6 +18,8 @@ NEGATIVE = "neg_ring_fd_or_mmap_leak"
 # Size of IsolatedFutexWord32: two lines, because the L2 prefetcher fetches them in pairs.
 ISOLATED_BYTES = 128
 NEGATIVE_CYCLE_S = 0.1
+# Flags of mixed_soak that leak a ring descriptor, a ring mapping and an anonymous mapping in every cycle.
+LEAKS = ("fd", "mmap", "anon")
 PERF_DENIED = re.compile(r"permission|not permitted|not supported|perf_event_paranoid", re.IGNORECASE)
 
 
@@ -93,8 +95,9 @@ def judge_contention(report: C2cReport, work: Mapping) -> str | None:
         return "the load did not run on both structures"
     if report.hitm == 0:
         return "perf sampled no HITM although two cores hand a word back and forth"
-    if not any(words.values()):
-        return "neither futex word is among the shared lines, so the profile missed the load"
+    absent = [name for name, accesses in words.items() if not accesses]
+    if absent:
+        return f"no shared line holds the {' or '.join(absent)} word, so the profile missed the load"
     for name, accesses in words.items():
         strays = sorted(offset for offset in accesses if offset != 0)
         if strays:
@@ -109,17 +112,21 @@ def audit_contention(ctx: RunContext, bin_dir: Path, perf: Mapping, near: list[i
     limits = budget(ctx, CONTENTION)
     data = ctx.out_dir / "c2c.data"
     data.unlink(missing_ok=True)
+    # Without -N perf copies every profiled binary to the home directory.
+    record = [perf["path"], "c2c", "record", "-N", "-o"]
+    # Errors of perf and of the profiled program look alike, so a program that cannot fail tries perf first.
+    trial = ctx.run(f"{CONTENTION}-trial", [*record, "/dev/null", "--", "true"],
+                    timeout_s=limits["timeout_s"])
+    if trial.returncode != 0:
+        status = "UNAVAILABLE" if trial.returncode and PERF_DENIED.search(trial.output) else "FAIL"
+        return ctx.record(CONTENTION, status, trial, reason=f"perf c2c record: {last_line(trial)}")
     cpus = [near[0], far[0], near[1], far[1]]
     profiled = ctx.run(f"{CONTENTION}-record", [
-        # Without -N perf copies every profiled binary to the home directory.
-        perf["path"], "c2c", "record", "-N", "-o", data, "--", bin_dir / "c2c_workload",
-        "--duration-s", limits["duration_s"], "--ring-cpu", cpus[0], "--sq-cpu", cpus[1],
-        "--futex-cpu", cpus[2], "--peer-cpu", cpus[3]], timeout_s=limits["timeout_s"])
+        *record, data, "--", bin_dir / "c2c_workload", "--duration-s", limits["duration_s"],
+        "--ring-cpu", cpus[0], "--sq-cpu", cpus[1], "--futex-cpu", cpus[2], "--peer-cpu", cpus[3]],
+        timeout_s=limits["timeout_s"])
     if profiled.returncode != 0:
-        # A denied perf never starts the workload, whose record would otherwise follow the message.
-        denied = '{"case_id":' not in profiled.output and PERF_DENIED.search(profiled.output)
-        status = "UNAVAILABLE" if denied else "FAIL"
-        return ctx.record(CONTENTION, status, profiled, reason=f"perf c2c record: {last_line(profiled)}")
+        return ctx.record(CONTENTION, "FAIL", profiled, reason=f"profiled workload: {last_line(profiled)}")
     listing = ctx.run(f"{CONTENTION}-report", [perf["path"], "c2c", "report", "-i", data, "--stdio"],
                       timeout_s=limits["timeout_s"], env={"LC_ALL": "C"})
     if listing.returncode != 0:
@@ -167,14 +174,13 @@ def run_mixed(ctx: RunContext, bin_dir: Path, case_id: str, label: str, cpus: tu
                       reason=f"mixed_soak {ending} without a usable record: {last_line(done)}")
 
 
-def merge_controls(descriptor: Mapping, mapping: Mapping) -> dict:
-    """The negative control holds only when the gate caught both kinds of leak."""
-    parts = {"descriptor": descriptor, "mapping": mapping}
-    missed = [f"{name}: {row['status']} {row['metrics'].get('reason', '')}".rstrip()
-              for name, row in parts.items() if row["status"] != "NEG_CAUGHT"]
-    metrics = {name: {**row["metrics"], "command": row["command"], "log": row["log_path"]}
-               for name, row in parts.items()}
-    return {**descriptor, "status": "FAIL" if missed else "NEG_CAUGHT",
+def merge_controls(parts: Mapping[str, Mapping]) -> dict:
+    """The negative control holds only when the gate caught every kind of leak."""
+    missed = [f"{kind}: {row['status']} {row['metrics'].get('reason', '')}".rstrip()
+              for kind, row in parts.items() if row["status"] != "NEG_CAUGHT"]
+    metrics = {kind: {**row["metrics"], "command": row["command"], "log": row["log_path"]}
+               for kind, row in parts.items()}
+    return {**next(iter(parts.values())), "status": "FAIL" if missed else "NEG_CAUGHT",
             "metrics": metrics | ({"reason": "; ".join(missed)} if missed else {}),
             "elapsed_ms": sum(row["elapsed_ms"] for row in parts.values())}
 
@@ -191,9 +197,9 @@ def run_suite(ctx: RunContext) -> list[dict]:
     rows.append(run_mixed(ctx, bin_dir, MIXED, MIXED, cpus, "--duration-s", limits["duration_s"],
                           "--teardown-every-s", limits["teardown_every_s"]))
     cycles = budget(ctx, NEGATIVE)["cycles"]
-    rows.append(merge_controls(*(
-        run_mixed(ctx, bin_dir, NEGATIVE, f"{NEGATIVE}-{kind}", cpus, "--cycles", cycles,
-                  "--teardown-every-s", NEGATIVE_CYCLE_S, f"--neg-leak-{kind}") for kind in ("fd", "mmap"))))
+    rows.append(merge_controls({
+        kind: run_mixed(ctx, bin_dir, NEGATIVE, f"{NEGATIVE}-{kind}", cpus, "--cycles", cycles,
+                        "--teardown-every-s", NEGATIVE_CYCLE_S, f"--neg-leak-{kind}") for kind in LEAKS}))
     return rows
 
 
