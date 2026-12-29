@@ -15,23 +15,23 @@ PROTOCOLS = ("sq_tail_release", "cq_head_release", "sqpoll_wakeup_dekker",
 
 
 def genmc_ok(done: Execution, negative: bool) -> bool:
-    if done.returncode is None or getattr(done, "timed_out", False):
+    if done.returncode is None:
         return False
-    if not re.search(r"^GenMC v0\.20\.0 ", done.output, re.M):
+    if not re.search(r"^GenMC v0\.20\.0 ", done.output, re.MULTILINE):
         return False
     if negative:
         return (done.returncode == 42 and "Error: Non-atomic race!" in done.output
                 and "Wna (sqe," in done.output and "Rna (sqe," in done.output)
-    counts = re.findall(r"^Number of complete executions explored: (\d+)$", done.output, re.M)
+    counts = re.findall(r"^Number of complete executions explored: (\d+)$", done.output, re.MULTILINE)
     return (done.returncode == 0 and "No errors were detected." in done.output
             and "Error:" not in done.output and len(counts) == 1 and int(counts[0]) > 0)
 
 
 def herd_ok(done: Execution, name: str, negative: bool) -> bool:
-    if done.returncode != 0 or getattr(done, "timed_out", False):
+    if done.returncode != 0:
         return False
     expected = "Sometimes" if negative else "Never"
-    observations = re.findall(r"^Observation (\S+) (\w+) (\d+) (\d+)$", done.output, re.M)
+    observations = re.findall(r"^Observation (\S+) (\w+) (\d+) (\d+)$", done.output, re.MULTILINE)
     return (len(observations) == 1 and observations[0][:2] == (name, expected)
             and (int(observations[0][2]) > 0) == negative and int(observations[0][3]) > 0)
 

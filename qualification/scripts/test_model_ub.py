@@ -30,6 +30,10 @@ def execution(returncode: int | None = 0, output: str = "", log_path: str = "log
     return ledger.Execution("cmd", log_path, 2.0, returncode, output)
 
 
+def parse_san_opts(raw: str) -> set[str]:
+    return {item.strip() for item in raw.split(":") if item.strip()}
+
+
 # --- model runner tests -----------------------------------------------------------------------
 
 
@@ -63,18 +67,28 @@ def test_herd_ok_positive_and_negative():
     )
 
 
-def test_model_checker_fails_on_any_bad_genmc(ctx, monkeypatch):
+def test_model_checker_rejects_bad_genmc(ctx, monkeypatch):
     case = next(c for c in ledger.load_matrix()["model"] if c["case_id"] == "model_checker_protocol")
     monkeypatch.setattr(run_model.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    invoked: list[tuple[str, str]] = []
 
-    # All 10 checks pass (5 protocols x RC11/IMM).
-    monkeypatch.setattr(
-        ledger.RunContext,
-        "run",
-        lambda self, name, argv, *, timeout_s, env=None, cwd=None: execution(0, GENMC_OK_OUT, f"logs/{name}.log"),
-    )
+    def ok_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        del self, timeout_s, env, cwd
+        assert argv[0] == "genmc"
+        invoked.append((argv[1], Path(argv[2]).name))
+        return execution(0, GENMC_OK_OUT, f"logs/{name}.log")
+
+    # All 10 checks MUST cover all 5 distinct protocols across both --rc11 and --imm.
+    monkeypatch.setattr(ledger.RunContext, "run", ok_run)
     ok_row = run_model.check_case(ctx, case)
     assert ok_row["status"] == "PASS" and ok_row["metrics"]["checks"] == 10
+    expected_pairs = {
+        (mode, f"genmc_{proto}.c")
+        for proto in run_model.PROTOCOLS
+        for mode in ("--rc11", "--imm")
+    }
+    assert len(invoked) == 10
+    assert set(invoked) == expected_pairs
 
     # Any single failing / 0-execution / timed-out GenMC invocation MUST fail the case.
     for bad_exec in (
@@ -93,7 +107,48 @@ def test_model_checker_fails_on_any_bad_genmc(ctx, monkeypatch):
         assert bad_row["status"] == "FAIL"
 
 
-def test_model_negative_requires_all_four_checks(ctx, monkeypatch):
+def test_model_suite_covers_both_arches(ctx, monkeypatch):
+    monkeypatch.setattr(run_model.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    seen_herd: list[tuple[str, str]] = []
+    seen_genmc: list[tuple[str, str, str]] = []
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        del self, timeout_s, env, cwd
+        case_id = name.rsplit("-", 1)[0]
+        if argv[0] == "herd7":
+            path = Path(argv[1])
+            seen_herd.append((path.parent.name, path.name))
+            verdict = "Sometimes 1 3" if case_id == "neg_missing_sq_release" else "Never 0 3"
+            return execution(0, f"Observation {path.stem} {verdict}\n", f"logs/{name}.log")
+        assert argv[0] == "genmc"
+        seen_genmc.append((case_id, argv[1], Path(argv[2]).name))
+        if case_id == "neg_missing_sq_release":
+            return execution(42, GENMC_NEG_OUT, f"logs/{name}.log")
+        return execution(0, GENMC_OK_OUT, f"logs/{name}.log")
+
+    monkeypatch.setattr(ledger.RunContext, "run", fake_run)
+    rows = run_model.run_suite(ctx)
+    assert ledger.reconcile(rows, ["model"], "quick", strict=True) == []
+
+    expected_herd = {
+        (arch, f"{proto}.litmus")
+        for arch in ("x86_64", "aarch64")
+        for proto in (*run_model.PROTOCOLS, "neg_missing_sq_release")
+    }
+    assert len(seen_herd) == 12 and set(seen_herd) == expected_herd
+
+    expected_genmc = {
+        ("model_checker_protocol", mode, f"genmc_{proto}.c")
+        for proto in run_model.PROTOCOLS
+        for mode in ("--rc11", "--imm")
+    } | {
+        ("neg_missing_sq_release", mode, "genmc_neg_missing_sq_release.c")
+        for mode in ("--rc11", "--imm")
+    }
+    assert len(seen_genmc) == 12 and set(seen_genmc) == expected_genmc
+
+
+def test_model_negative_requires_four_checks(ctx, monkeypatch):
     case = next(c for c in ledger.load_matrix()["model"] if c["case_id"] == "neg_missing_sq_release")
     monkeypatch.setattr(run_model.shutil, "which", lambda tool: f"/usr/bin/{tool}")
     herd_hit = "Observation neg_missing_sq_release Sometimes 1 3\n"
@@ -123,7 +178,7 @@ def test_model_negative_requires_all_four_checks(ctx, monkeypatch):
         assert missed["status"] == "FAIL"
 
 
-def test_model_missing_tool_fails_strict_and_neg(ctx, monkeypatch):
+def test_missing_tool_fails_strict(ctx, monkeypatch):
     monkeypatch.setattr(run_model.shutil, "which", lambda tool: None if tool == "genmc" else "/usr/bin/herd7")
     monkeypatch.setattr(
         ledger.RunContext,
@@ -156,7 +211,7 @@ def test_sanitizer_ok_bounds():
     assert not run_ub_dma.sanitizer_ok(ok, "tsan", 1)
 
 
-def test_sanitizer_runner_checks_asan_and_tsan(ctx, tmp_path, monkeypatch):
+def test_sanitizer_runner_checks_profiles(ctx, tmp_path, monkeypatch):
     case = next(c for c in ledger.load_matrix()["ub_dma"] if c["case_id"] == run_ub_dma.SAN_CASE)
     seen_envs: list[tuple[str, dict]] = []
     monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
@@ -171,8 +226,15 @@ def test_sanitizer_runner_checks_asan_and_tsan(ctx, tmp_path, monkeypatch):
     row = run_ub_dma.sanitizers(ctx, case)
     assert row["status"] == "PASS"
     assert [p for p, _ in seen_envs] == ["asan-fuzz", "asan-fuzz", "tsan", "tsan"]
-    assert "halt_on_error=1" in seen_envs[0][1]["ASAN_OPTIONS"]
-    assert "second_deadlock_stack=1" in seen_envs[2][1]["TSAN_OPTIONS"]
+    for profile, env in seen_envs:
+        if profile == "asan-fuzz":
+            asan_opts = parse_san_opts(env.get("ASAN_OPTIONS", ""))
+            ubsan_opts = parse_san_opts(env.get("UBSAN_OPTIONS", ""))
+            assert {"detect_leaks=1", "halt_on_error=1"} <= asan_opts
+            assert "halt_on_error=1" in ubsan_opts
+        else:
+            tsan_opts = parse_san_opts(env.get("TSAN_OPTIONS", ""))
+            assert {"halt_on_error=1", "second_deadlock_stack=1"} <= tsan_opts
 
     # Non-zero exit, timeout, or 0 passed checks under TSan or ASan MUST fail.
     for bad in (
@@ -244,7 +306,7 @@ def test_dma_ok_and_runner_verdicts(ctx, tmp_path, monkeypatch):
         assert by_id[neg_id]["status"] == "FAIL"
 
 
-def test_ub_dma_build_error_fails_closed(ctx, tmp_path, monkeypatch):
+def test_dma_build_error_fails_closed(ctx, tmp_path, monkeypatch):
     def failing_build(self, profile, *targets):
         del self, targets
         if profile == "release":
