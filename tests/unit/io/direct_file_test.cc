@@ -44,6 +44,18 @@ int Transfer(DirectFile& file) {
   REQUIRE(pool);
   auto buffer = pool->Checkout();
   REQUIRE(buffer);
+  auto moved = std::move(file);
+  auto invalid_read = file.PrepareReadFixed(*pool, *buffer, length, 0);
+  auto invalid_write = file.PrepareWriteFixed(*pool, *buffer, length, 0);
+  REQUIRE(!invalid_read && invalid_read.error() == UringErrorCode::kBadFd);
+  REQUIRE(!invalid_write && invalid_write.error() == UringErrorCode::kBadFd);
+  REQUIRE(!pool->HasPendingDma());
+  file = std::move(moved);
+  REQUIRE(file.PrepareReadFixed(*pool, *buffer, length, 0));
+  REQUIRE(pool->CancelInFlight(*buffer) && !pool->HasPendingDma());
+  REQUIRE(!pool->CancelInFlight(*buffer));
+  REQUIRE(file.PrepareWriteFixed(*pool, *buffer, length, 0));
+  REQUIRE(pool->CancelInFlight(*buffer) && !pool->HasPendingDma());
   REQUIRE(file.ValidateTransfer(buffer->Data(), length, 0) == length);
   auto is_invalid = [](const auto& result) { return !result && result.error() == UringErrorCode::kInvalid; };
   REQUIRE(is_invalid(file.ValidateTransfer(nullptr, length, 0)));

@@ -18,6 +18,8 @@ struct IndexRange {
   constexpr bool operator==(const IndexRange&) const noexcept = default;
 };
 
+static_assert(uarch::NoPadding<IndexRange> && uarch::RegisterPassable<IndexRange>);
+
 class ResourceRegistry final {
  public:
   static constexpr std::uint32_t kMaxBgids = 64U;
@@ -130,7 +132,7 @@ class ResourceRegistry final {
   template <class Ring>
   [[nodiscard]] Result<void> RegisterRestrictions(Ring& ring,
                                                   std::span<const abi::IoUringRestriction> restrictions) const noexcept {
-    if (restrictions.empty()) return std::unexpected(UringErrorCode::kInvalid);
+    if (restrictions.empty() || restrictions.size() > UINT32_MAX) return std::unexpected(UringErrorCode::kInvalid);
     auto res = ring.Register(abi::kRegisterRestrictions, restrictions.data(), static_cast<std::uint32_t>(restrictions.size()));
     if (!res) return std::unexpected(res.error());
     return {};
@@ -145,7 +147,7 @@ class ResourceRegistry final {
 
   template <class Ring>
   [[nodiscard]] Result<void> RegisterIoWqAff(Ring& ring, std::span<const std::byte> cpu_mask) const noexcept {
-    if (cpu_mask.empty()) return std::unexpected(UringErrorCode::kInvalid);
+    if (cpu_mask.empty() || cpu_mask.size() > UINT32_MAX) return std::unexpected(UringErrorCode::kInvalid);
     auto res = ring.Register(abi::kRegisterIoWqAff, cpu_mask.data(), static_cast<std::uint32_t>(cpu_mask.size()));
     if (!res) return std::unexpected(res.error());
     return {};

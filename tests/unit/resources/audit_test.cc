@@ -20,9 +20,13 @@ int ZcrxStride() {
     std::uint32_t len;
     std::uint32_t pad;
   };
-  alignas(8) std::array<std::uint64_t, 8> storage{};
+  std::array<abi::IoUringZcrxRqe, 4> storage{};
   std::uint32_t head = 0, tail = 0;
-  ZcrxRefillQueue queue{&head, &tail, 4, storage.data()};
+  ZcrxRefillQueue queue{&head, &tail, storage};
+  ZcrxRefillQueue invalid{&head, &tail, std::span{storage}.first(3)};
+  REQUIRE(invalid.FreeSlots() == 0 && !invalid.EnqueueAreaOffset(1, 0, 4));
+  REQUIRE(!queue.EnqueueAreaOffset(1, 1ULL << 48, 1) && queue.FreeSlots() == 4);
+  REQUIRE(!queue.MakeAreaToken(1, UINT64_MAX));
   REQUIRE(queue.EnqueueAreaOffset(3, 4096, 123));
   REQUIRE(queue.EnqueueAreaOffset(7, 8192, 456));
   REQUIRE(queue.FlushTail() == 2 && tail == 2);
@@ -40,8 +44,13 @@ int ZcrxStride() {
 int LeaseLifetime() {
   std::array<abi::IoUringBuf, 4> descriptors{};
   std::array<std::byte, 256> backing{};
+  ScriptedRing scripted;
+  auto mapped = ProvidedBufferRing::CreateKernelMapped(scripted, 4, 64, 1, backing);
+  REQUIRE(!mapped && mapped.error() == UringErrorCode::kNotSupported && scripted.LastRegisterOpcode() == 0);
   auto ring = ProvidedBufferRing::CreateInMemory(descriptors, backing, 64, 1, true);
   REQUIRE(ring);
+  REQUIRE(ring->BufferSpan(0, 2, 63).empty());
+  REQUIRE(ring->BufferSpan(0, 1, UINT32_MAX).empty());
   auto first = ring->AcquireLease(24, abi::kCqeBuffer | abi::kCqeBufMore);
   auto final = ring->AcquireLease(40, abi::kCqeBuffer);
   REQUIRE(first && final && final->Bytes().data() == backing.data() + 24);
@@ -49,12 +58,17 @@ int LeaseLifetime() {
   REQUIRE(!duplicate && duplicate.error() == UringErrorCode::kBusy);
   final->Release();
   REQUIRE(ring->SharedTail() == 4 && first->IsActive());
+  auto busy = ring->Unregister();
+  REQUIRE(!busy && busy.error() == UringErrorCode::kBusy);
   first->Release();
   REQUIRE(ring->SharedTail() == 5);
   auto full = ring->AcquireLease(64, abi::kCqeBuffer);
   REQUIRE(full && full->Bytes().data() == backing.data());
   REQUIRE(!ring->AcquireBundleLease(128, abi::kCqeBuffer));
   full->Release();
+  REQUIRE(!ring->AcquireBundleLease(128, abi::kCqeBuffer | (1U << abi::kCqeBufferShift)));
+  ring = ProvidedBufferRing::CreateInMemory(descriptors, backing, 64, 1);
+  REQUIRE(ring);
   auto bundle = ring->AcquireBundleLease(128, abi::kCqeBuffer | (1U << abi::kCqeBufferShift));
   REQUIRE(bundle && bundle->BufferCount() == 2);
   REQUIRE(!ring->AcquireLease(1, abi::kCqeBuffer | (2U << abi::kCqeBufferShift)));
@@ -62,6 +76,15 @@ int LeaseLifetime() {
   const auto before = ring->SharedTail();
   bundle->Release();
   REQUIRE(ring->SharedTail() == before + 2);
+  for (unsigned i = 0; i < 2; ++i) {
+    REQUIRE(ring->AcquireLease(1, abi::kCqeBuffer | (3U << abi::kCqeBufferShift)));
+  }
+  REQUIRE(!ring->AcquireBundleLease(64, abi::kCqeBuffer));
+  REQUIRE(ring->AcquireLease(1, abi::kCqeBuffer | (3U << abi::kCqeBufferShift)));
+  REQUIRE(!ring->AcquireBundleLease(64, abi::kCqeBuffer));
+  REQUIRE(ring->ActiveSliceCount() == 0);
+  REQUIRE(ring->Unregister() && ring->Unregister());
+  REQUIRE(!ring->AcquireLease(1, abi::kCqeBuffer) && ring->BufferSpan(0, 1).empty());
   return 0;
 }
 int FixedRanges() {
@@ -78,6 +101,11 @@ int FixedRanges() {
   auto occupied = files.AllocateSlot();
   REQUIRE(occupied && !files.ConfigureKernelAllocRange(ring, {0, 2}));
   REQUIRE(files.RegisterSparseFiles(ring, 4));
+  REQUIRE(ring.LastRegisterOpcode() == abi::kRegisterFiles2);
+  const std::array<int, 2> update{1, 2};
+  REQUIRE(!files.UpdateFiles(ring, 3, update));
+  REQUIRE(!files.UpdateFiles2(ring, UINT32_MAX, update));
+  REQUIRE(files.UpdateFiles(ring, 2, update));
   REQUIRE(files.ConfigureKernelAllocRange(ring, {2, 2}));
   REQUIRE(files.KernelAllocRange().offset == 2 && files.KernelAllocRange().count == 2);
   REQUIRE(!files.ConfigureKernelAllocRange(ring, {3, 2}));
@@ -105,6 +133,9 @@ int FixedRanges() {
   REQUIRE(!buffers.RegisterBuffers(ring, huge));
   const std::array<IoVec, 4> covered{};
   REQUIRE(buffers.RegisterBuffers(ring, covered));
+  REQUIRE(!buffers.UpdateBuffers(ring, 3, short_iov));
+  REQUIRE(!buffers.UpdateBuffers(ring, UINT32_MAX, short_iov));
+  REQUIRE(buffers.UpdateBuffers(ring, 2, short_iov));
   struct CaptureRing {
     std::uint64_t flags{1};
     std::uint32_t nr_args{1};
@@ -127,6 +158,10 @@ int FixedRanges() {
   FixedFileTable<> a{*a_range};
   REQUIRE(a.RegisterSparseFiles(ring, 6));
   REQUIRE(!a.ConfigureKernelAllocRange(ring, *b_range));
+  FixedFileTable<> b{*b_range};
+  REQUIRE(!b.UpdateFiles(ring, 1, update) && b.UpdateFiles2(ring, 2, update));
+  FixedBufferTable<> high{{2, 2}};
+  REQUIRE(!high.UpdateBuffers(ring, 1, short_iov) && high.UpdateBuffers(ring, 2, short_iov));
   auto kernel_range = registry.ConfigureKernelFileAllocRange(ring, 2);
   REQUIRE(kernel_range && kernel_range->offset == 4 && kernel_range->count == 2 && registry.RemainingFiles() == 0);
   return 0;
@@ -168,6 +203,7 @@ int KernelPartition() {
     if (ring->Cq().ReapBatch(completion) != 1) return -997;
     return completion[0].result;
   };
+  REQUIRE(files.ConfigureKernelAllocRange(*ring, {0, 0}));
   REQUIRE(submit(ops::PrepareOpenatDirect(AT_FDCWD, "/dev/null", O_RDONLY, 0, abi::kFileIndexAlloc)) < 0);
   REQUIRE(!files.ConfigureKernelAllocRange(*ring, {3, 2}));
   REQUIRE(files.ConfigureKernelAllocRange(*ring, {2, 2}));

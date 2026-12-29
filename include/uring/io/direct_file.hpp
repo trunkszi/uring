@@ -154,6 +154,7 @@ class DirectFile final {
   }
   [[nodiscard]] Result<ops::ReadFixed> PrepareReadFixed(resources::FixedBufferPool& pool, const resources::BufferHandle& buffer,
                                                         std::uint32_t len, std::uint64_t offset) const noexcept {
+    if (!fd_.valid()) return std::unexpected(UringErrorCode::kBadFd);
     if (len > buffer.Capacity()) return std::unexpected(UringErrorCode::kInvalid);
     auto valid = ValidateTransfer(buffer.Data(), len, offset);
     if (!valid) return std::unexpected(valid.error());
@@ -164,6 +165,7 @@ class DirectFile final {
   [[nodiscard]] Result<ops::WriteFixed> PrepareWriteFixed(resources::FixedBufferPool& pool,
                                                           const resources::BufferHandle& buffer, std::uint32_t len,
                                                           std::uint64_t offset) const noexcept {
+    if (!fd_.valid()) return std::unexpected(UringErrorCode::kBadFd);
     if (len > buffer.Capacity()) return std::unexpected(UringErrorCode::kInvalid);
     auto valid = ValidateTransfer(buffer.Data(), len, offset);
     if (!valid) return std::unexpected(valid.error());

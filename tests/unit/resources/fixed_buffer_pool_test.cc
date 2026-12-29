@@ -19,8 +19,14 @@ using resources::FixedBufferPool;
     }                                                              \
   } while (false)
 
+std::array<bool, 256> OpenDescriptors() {
+  std::array<bool, 256> descriptors{};
+  for (std::size_t i = 0; i < descriptors.size(); ++i) descriptors[i] = ::fcntl(static_cast<int>(i), F_GETFD) >= 0;
+  return descriptors;
+}
 struct RecordingRing {
-  ScriptedRing ring{8, 16};
+  KernelRing& ring;
+  int Fd() const noexcept { return ring.Fd(); }
   void* base{};
   std::uint32_t registrations{};
   std::uint32_t unregistrations{};
@@ -39,7 +45,9 @@ struct RecordingRing {
 
 int Lifecycle() {
   ScriptedRing ring{8, 16};
+  const auto descriptors = OpenDescriptors();
   auto pool = FixedBufferPool::Create(ring, 1, 4096);
+  REQUIRE(OpenDescriptors() == descriptors);
   REQUIRE(pool && pool->Capacity() == 1 && pool->Available() == 1);
   REQUIRE(ring.LastRegisterOpcode() == abi::kRegisterBuffers);
   auto buffer = pool->Checkout();
@@ -48,6 +56,7 @@ int Lifecycle() {
   REQUIRE(pool->MarkInFlight(*buffer));
   REQUIRE(!pool->MarkInFlight(*buffer));
   REQUIRE(pool->Quarantine(*buffer) && pool->Quarantine(*buffer));
+  REQUIRE(!pool->CancelInFlight(*buffer));
   REQUIRE(pool->HasPendingDma() && !pool->Checkout());
   REQUIRE(!pool->ReleaseCheckout(*buffer));
   REQUIRE(pool->CompleteInFlight(*buffer));
@@ -56,6 +65,7 @@ int Lifecycle() {
   REQUIRE(next && next->Generation() == 2);
   REQUIRE(!pool->ReleaseCheckout(*buffer) && !pool->MarkInFlight(*buffer));
   REQUIRE(pool->MarkInFlight(*next));
+  REQUIRE(!pool->CancelInFlight(*buffer) && pool->HasPendingDma());
   REQUIRE(!pool->CompleteInFlight(*buffer) && !pool->Quarantine(*buffer));
   REQUIRE(pool->CompleteInFlight(*next));
   auto third = pool->Checkout();
@@ -100,7 +110,9 @@ int Allocation() {
 }
 
 int Teardown() {
-  RecordingRing ring;
+  auto kernel = KernelRing::Create(8);
+  REQUIRE(kernel);
+  RecordingRing ring{*kernel};
   {
     auto pool = FixedBufferPool::Create(ring, 1, 4096);
     REQUIRE(pool);
@@ -114,19 +126,26 @@ int Teardown() {
   ring.reject_registration = false;
   for (int scenario = 0; scenario < 3; ++scenario) {
     const auto before = ring.unregistrations;
+    const auto descriptors = OpenDescriptors();
     {
       auto pool = FixedBufferPool::Create(ring, 1, 4096);
       REQUIRE(pool);
-      if (scenario < 3) {
-        auto buffer = pool->Checkout();
-        REQUIRE(buffer && pool->MarkInFlight(*buffer));
-        if (scenario == 1) REQUIRE(pool->Quarantine(*buffer));
-        if (scenario == 2) pool->ReleaseOwnershipOnStall();
-      } else {
-        pool->ReleaseOwnershipOnStall();
-      }
+      auto buffer = pool->Checkout();
+      REQUIRE(buffer && pool->MarkInFlight(*buffer));
+      if (scenario == 1) REQUIRE(pool->Quarantine(*buffer));
+      if (scenario == 2) pool->ReleaseOwnershipOnStall();
     }
     REQUIRE(ring.unregistrations == before);
+    REQUIRE(kernel->Register(abi::kUnregisterBuffers, nullptr, 0));
+    const auto retained = OpenDescriptors();
+    int pinned = -1;
+    for (std::size_t index = 0; index < retained.size(); ++index) {
+      if (retained[index] && !descriptors[index]) {
+        REQUIRE(pinned == -1);
+        pinned = static_cast<int>(index);
+      }
+    }
+    REQUIRE(pinned >= 0 && ::close(pinned) == 0);
     unsigned char resident{};
     REQUIRE(::mincore(ring.base, 4096, &resident) == 0);
     static_cast<std::uint8_t*>(ring.base)[0] = 42;
@@ -238,11 +257,6 @@ int RingFdReuse() {
   return 0;
 }
 
-std::array<bool, 256> OpenDescriptors() {
-  std::array<bool, 256> descriptors{};
-  for (std::size_t i = 0; i < descriptors.size(); ++i) descriptors[i] = ::fcntl(static_cast<int>(i), F_GETFD) >= 0;
-  return descriptors;
-}
 int RetainedRingReference() {
   for (bool disarm : {false, true}) {
     auto ring = KernelRing::Create(8);
@@ -270,7 +284,7 @@ int RetainedRingReference() {
     unsigned char resident{};
     REQUIRE(::mincore(base, 4096, &resident) == 0);
     // No request was submitted; this test can release both retained resources.
-    if (disarm) REQUIRE(ToResult(sys::SysIoUringRegister(retained_fd, abi::kUnregisterBuffers, nullptr, 0)));
+    REQUIRE(ToResult(sys::SysIoUringRegister(retained_fd, abi::kUnregisterBuffers, nullptr, 0)));
     REQUIRE(::close(retained_fd) == 0);
     REQUIRE(::munmap(base, 8191) == 0);
   }
