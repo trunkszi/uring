@@ -31,10 +31,10 @@ class ProvidedBufferRing;
 class BufferLease final {
   struct Spec {
     using Word = std::uint64_t;
-    std::uint32_t bytes[[= uarch::bits::Field{0, 32}]];
-    std::uint16_t bid[[= uarch::bits::Field{32, 10}]];
-    std::uint16_t count[[= uarch::bits::Field{42, 11}]];
-    bool more[[= uarch::bits::Flag{53}]];
+    bool more[[= uarch::bits::Flag{0}]];
+    std::uint16_t bid[[= uarch::bits::Field{1, 10}]];
+    std::uint16_t count[[= uarch::bits::Field{11, 11}]];
+    std::uint32_t bytes[[= uarch::bits::Field{32, 32}]];
   };
   struct Storage {
     ProvidedBufferRing* owner{};
