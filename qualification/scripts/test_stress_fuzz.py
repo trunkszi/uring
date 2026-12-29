@@ -398,3 +398,41 @@ def test_stress_single_fault_fail_accumulates(monkeypatch, ctx: ledger.RunContex
     assert fi["status"] == "FAIL"
     assert fi["metrics"]["points_passed"] == fi["metrics"]["points_total"] - 1
     assert "io_uring_register/ENOMEM@2" in fi["metrics"]["reason"]
+
+
+def test_stress_fail_before_trap_preserved(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+    monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
+    detail = "SQPOLL signal phase stalled"
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        if name.startswith("fi-"):
+            Path(env["QUAL_INJECT_HIT_FILE"]).write_text("hits=1\n")
+            out = '{"fault_probe":true,"fd_delta":0,"ring_fd_delta":0,"map_delta":0,"ring_map_delta":0,"leaked":false}\n'
+            return ledger.Execution(" ".join(map(str, argv)), log_path, 10.0, 0, out)
+        if name == "stress_signal_overflow":
+            out = (
+                f'signal_overflow_stress: phase failed: reason="{detail}" in_flight=4 shutdown_error=timed out (110)\n'
+                '{"case_id":"stress_signal_overflow","engine":"uring","status":"FAIL","elapsed_ms":5120.0,'
+                f'"metrics":{{"reason":"{detail}","shutdown_failed":true,"shutdown_in_flight":4,'
+                '"shutdown_error":"timed out","shutdown_error_code":110}}\n'
+                "uring invariant: drain Proactor before destruction\n"
+            )
+            return ledger.Execution(" ".join(map(str, argv)), log_path, 5120.0, -4, out)
+        if name == "neg_drop_enobufs_rearm":
+            out = '{"case_id":"neg_drop_enobufs_rearm","engine":"uring","status":"NEG_CAUGHT","elapsed_ms":10.0,"metrics":{}}\n'
+            return ledger.Execution(" ".join(map(str, argv)), log_path, 10.0, 0, out)
+        out = f'{{"case_id":"{name}","engine":"uring","status":"PASS","elapsed_ms":10.0,"metrics":{{}}}}\n'
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 10.0, 0, out)
+
+    monkeypatch.setattr(ledger.RunContext, "run", fake_run)
+    rows = run_stress.run_suite(ctx)
+    for row in rows:
+        ledger.validate_record(row)
+    by_id = {row["case_id"]: row for row in rows}
+    sig = by_id["stress_signal_overflow"]
+    assert sig["status"] == "FAIL"
+    assert sig["metrics"]["reason"] == detail
+    assert sig["metrics"]["shutdown_failed"] is True
+    assert sig["metrics"]["shutdown_in_flight"] == 4
