@@ -84,10 +84,8 @@ REGISTER_VALUE_PROBES = {
 }
 BRANCHLESS_PROBES = ABI_LEAF_PROBES | {"proactor_sqe_encode_probe"}
 # Their flag tests stay below bit 31 and must encode as imm32 instead of a 64-bit mask load.
-LOW_FLAG_PROBES = ABI_LEAF_PROBES | {
-    "operation_slab_complete_probe",
-    "buffer_ring_lease_probe",
-}
+# Slab completion is absent: clearing the header flag at bit 32 legitimately needs a 64-bit mask.
+LOW_FLAG_PROBES = ABI_LEAF_PROBES | {"buffer_ring_lease_probe"}
 # Process entry and invariant failure are not hot paths.
 COLD_PROBES = {"main", "invariant_panic_probe"}
 
@@ -156,6 +154,14 @@ def _is_hot(symbol: str) -> bool:
     return not symbol.startswith("_Z") and symbol not in COLD_PROBES
 
 
+def _is_cold(symbol: str) -> bool:
+    return (
+        symbol == "invariant_panic_probe"
+        or symbol.startswith("_ZN5uring3sys5Panic")
+        or symbol.endswith(".cold")
+    )
+
+
 def _leaves_function(name: str, instruction: str) -> bool:
     """Whether a jump targets another symbol, a register or memory."""
     jump = re.match(r"j\w+\s+(.*)$", instruction)
@@ -169,6 +175,37 @@ def _leaves_function(name: str, instruction: str) -> bool:
 
 def _indirect_call(instruction: str) -> bool:
     return bool(re.match(r"callq?\s+(?:r[a-z0-9]+\b|.*\[)", instruction))
+
+
+def _reached_instructions(
+    probe: str, functions: dict[str, list[str]], obj: str
+) -> list[tuple[str, str]]:
+    """Collect a probe's instructions with those of every hot callee, so outlining cannot hide a defect."""
+    reached = []
+    pending = [probe]
+    seen = {probe}
+    while pending:
+        name = pending.pop()
+        for instruction in functions[name]:
+            reached.append((name, instruction))
+            if not instruction.startswith("call") and not _leaves_function(
+                name, instruction
+            ):
+                continue
+            operand = instruction.split(maxsplit=1)[1]
+            labelled = re.search(r"<([^>+]+)(?:\+0x[0-9a-fA-F]+)?>", operand)
+            target = labelled[1] if labelled else operand
+            # Local symbols are relocated against their own function section.
+            target = re.sub(r"^\.text\.(?:(?:unlikely|hot)\.)?", "", target)
+            if target in seen or _is_cold(target):
+                continue
+            if target not in functions:
+                raise RuntimeError(
+                    f"{probe} ({obj}) reaches code the audit cannot inspect: {instruction}"
+                )
+            seen.add(target)
+            pending.append(target)
+    return reached
 
 
 def audit_abi(functions: dict[str, list[str]], out, obj: str) -> None:
@@ -216,24 +253,26 @@ def audit_instructions(functions: dict[str, list[str]], out, obj: str) -> None:
                 "idivq",
             } or SOFT_DIVISION.intersection(instruction.split()[1:]):
                 raise RuntimeError(f"Integer division in {name} ({obj}): {instruction}")
-            if (
-                name in BRANCHLESS_PROBES
-                and mnemonic.startswith("j")
-                and mnemonic != "jmp"
-            ):
-                raise RuntimeError(
-                    f"Conditional branch in branch-free {name} ({obj}): {instruction}"
-                )
-            if name in LOW_FLAG_PROBES and mnemonic.startswith("movabs"):
-                raise RuntimeError(
-                    f"64-bit immediate in low-flag {name} ({obj}): {instruction}"
-                )
             if (leaf or "static_dispatch" in name) and _indirect_call(instruction):
                 raise RuntimeError(f"Indirect call in {name} ({obj}): {instruction}")
             total += 1
             branches += mnemonic.startswith(("j", "loop"))
             calls += mnemonic.startswith("call")
             syscalls += mnemonic == "syscall"
+        branchless = name in BRANCHLESS_PROBES
+        low_flag = name in LOW_FLAG_PROBES
+        if not branchless and not low_flag:
+            continue
+        for owner, instruction in _reached_instructions(name, functions, obj):
+            mnemonic = instruction.split()[0]
+            if branchless and mnemonic.startswith("j") and mnemonic != "jmp":
+                raise RuntimeError(
+                    f"Conditional branch in branch-free {name} via {owner} ({obj}): {instruction}"
+                )
+            if low_flag and mnemonic.startswith("movabs"):
+                raise RuntimeError(
+                    f"64-bit immediate in low-flag {name} via {owner} ({obj}): {instruction}"
+                )
     out.table(
         "Instruction audit",
         ["Object", "Instructions", "Branches", "Calls", "Syscalls"],
@@ -253,13 +292,13 @@ def audit_sections(readobj: str, symbols: list[str], out, obj: str) -> None:
     }
     rows = []
     for name in symbols:
-        cold = name == "invariant_panic_probe" or name.startswith("_ZN5uring3sys5Panic")
+        cold = _is_cold(name)
         if not cold and not _is_hot(name):
             continue
         section = sections.get(name)
         if section is None:
             raise RuntimeError(f"No ELF section recorded for {name} ({obj})")
-        if section.startswith(COLD_SECTION) != (cold or name.endswith(".cold")):
+        if section.startswith(COLD_SECTION) != cold:
             raise RuntimeError(
                 f"{'Cold' if cold else 'Hot'} symbol {name} ({obj}) is placed in {section}"
             )
