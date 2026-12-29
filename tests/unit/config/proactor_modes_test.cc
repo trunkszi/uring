@@ -406,6 +406,43 @@ int SqPollCancelRace() {
   if (!finished || engine.Backend().attempts != 2 || engine.InFlight() != 0 || !engine.Shutdown()) return 131;
   return 0;
 }
+int RetryStillPublishes() {
+  using Engine = BasicProactor<DelayedCancel>;
+  auto arena = Engine::ArenaStorage::Create();
+  if (!arena) return 136;
+  ScriptedRing ring{1, 8};
+  ring.SetAutoCompleteNops(false);
+  Engine engine{DelayedCancel{ring}, std::move(*arena), ProactorConfig{.mode = ProactorMode::SqPoll()}};
+  auto target = engine.Arm(1, ops::PrepareNop());
+  auto queued = engine.Arm(1, ops::PrepareNop());
+  if (!target || !queued || !engine.Cancel(*target)) return 137;
+  auto result = engine.Submit();
+  const bool published = engine.DeferredCount() == 0 && ring.Sq().SharedTail() == 2;
+  ring.ScriptCqe(*target, 0);
+  ring.ScriptCqe(*queued, 0);
+  auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+  if (!engine.DrainBlocking(sink, 2) || result || result.error() != UringErrorCode::kAgain || !published) return 138;
+  return 0;
+}
+int AwaitNotification() {
+  using Engine = BasicProactor<DelayedCancel>;
+  auto arena = Engine::ArenaStorage::Create();
+  if (!arena) return 132;
+  ScriptedRing ring;
+  Engine engine{DelayedCancel{ring}, std::move(*arena), ProactorConfig{.mode = ProactorMode::SqPoll()}};
+  auto sink = MakeFnDispatcher([](const Delivery&) noexcept {});
+  auto token = engine.Arm(1, ops::PrepareSendZc(-1, nullptr, 0));
+  if (!token) return 133;
+  ring.ScriptCqe(*token, 0, abi::kCqeMore);
+  if (!engine.Tick(sink) || !engine.EnqueueControl(1, {{*token, engine.Instance()}, 0, ControlKind::kSyncCancel, 0}))
+    return 134;
+  auto wait = engine.Tick(sink);
+  bool retained = engine.Contains(*token);
+  ring.ScriptCqe(*token, 0, abi::kCqeNotif);
+  auto finished = engine.Tick(sink);
+  if (!wait || !retained || !finished || engine.InFlight() != 0 || engine.Backend().attempts != 0) return 135;
+  return 0;
+}
 int RetryChain() {
   BasicProactor<CountingRing> engine{std::in_place};
   auto& backend = engine.Backend();
@@ -460,6 +497,8 @@ int WakeAndWait() {
 }
 static_assert(!std::is_constructible_v<Proactor, KernelRing&&> && !std::is_constructible_v<Proactor, std::in_place_t>);
 int main() {
+  if (auto result = RetryStillPublishes()) return result;
+  if (auto result = AwaitNotification()) return result;
   if (auto result = SqPollCancelRace()) return result;
   if (auto result = RetryChain()) return result;
   if (auto result = WakeAndWait()) return result;

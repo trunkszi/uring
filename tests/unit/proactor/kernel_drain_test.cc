@@ -1,4 +1,8 @@
+#include <poll.h>
+#include <sys/eventfd.h>
+
 #include <uring/core/proactor.hpp>
+#include <uring/ops/net.hpp>
 
 #include "../../support/host_kernel.hpp"
 using namespace uring;
@@ -16,8 +20,50 @@ struct Sink {
     }
   }
 };
+bool SqPollSubmitCount() {
+  auto engine = Proactor::Builder().Entries(4).Mode(ProactorMode::SqPoll()).Build();
+  if (!engine || !engine->Arm(1, ops::PrepareNop())) return false;
+  auto submitted = engine->Submit();
+  auto again = engine->Submit();
+  return engine->Shutdown() && submitted && *submitted == 1 && again && *again == 0;
+}
+bool FullSubmitCount() {
+  auto file = sys::UniqueFd::Adopt(eventfd(0, EFD_CLOEXEC));
+  auto engine = Proactor::Builder().Entries(4).Build();
+  if (!engine || !file) return false;
+  UserDataToken first{};
+  for (unsigned i = 0; i < 4; ++i) {
+    auto op = engine->Arm(1, ops::PreparePollAdd(file->get(), POLLIN));
+    if (!op) return false;
+    if (i == 0) first = *op;
+  }
+  if (!engine->Cancel(first)) return false;
+  auto submitted = engine->Submit();
+  return engine->Shutdown() && submitted && *submitted == 4;
+}
+bool SqPollShutdown(unsigned count) {
+  auto file = sys::UniqueFd::Adopt(eventfd(0, EFD_CLOEXEC));
+  auto engine = Proactor::Builder().Entries(4).Mode(ProactorMode::SqPoll()).Build();
+  if (!engine || !file) return false;
+  for (unsigned i = 0; i < count; ++i)
+    if (!engine->Arm(1, ops::PreparePollAdd(file->get(), POLLIN))) return false;
+  auto closed = engine->Shutdown();
+  if (!closed) {
+    std::fprintf(stderr, "shutdown with %u polls failed %u\n", count, static_cast<unsigned>(closed.error()));
+    static_cast<void>(engine->Shutdown());
+    return false;
+  }
+  return engine->Stage() == DrainStage::kClosed;
+}
 int main() {
   if (const int gate = test_support::SkipBelowKernel(6, 16); gate >= 0) return gate;
+  const bool sq_count = SqPollSubmitCount();
+  const bool full_count = FullSubmitCount();
+  if (!sq_count || !full_count) {
+    std::fprintf(stderr, "SQPOLL count ok=%d, full SQ count ok=%d\n", sq_count, full_count);
+    return 10;
+  }
+  if (!SqPollShutdown(4) || !SqPollShutdown(3)) return 11;
   auto created = Proactor::Create(2, RingMode::kStandard64_16, Sink::RequiredCaps());
   if (!created) return 1;
   auto& engine = *created;

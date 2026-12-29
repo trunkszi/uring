@@ -264,8 +264,17 @@ class BasicProactor final : public detail::ProactorLoops<BasicProactor<RingBacke
     return {};
   }
   [[nodiscard]] Result<void> Replay() noexcept;
-  [[nodiscard]] Result<void> SyncCancel(UserDataToken token) noexcept;
-  [[nodiscard]] Result<void> ProcessCancellations(std::uint32_t budget) noexcept;
+  [[nodiscard]] bool NeedsCancel(OpHeader header, UserDataToken target) noexcept {
+    // Once a zero-copy primary completes, only its buffer release is outstanding.
+    if (Kind(header) == OpKind::kZeroCopy && header.get<^^OpHeaderSpec::primary_done>()) return false;
+    if (Kind(header) == OpKind::kChain) {
+      const auto finished = header.get<^^OpHeaderSpec::member_terminal_seen>() | header.get<^^OpHeaderSpec::member_more_seen>();
+      if ((static_cast<unsigned>(finished) & (1U << Member(target))) != 0) return false;
+    }
+    return !ring_.Cq().TerminalPending(target);
+  }
+  [[nodiscard]] Result<std::uint32_t> SyncCancel(UserDataToken token) noexcept;
+  [[nodiscard]] Result<std::uint32_t> ProcessCancellations() noexcept;
   void RequeueControl(std::uint32_t slot, const ControlCommand& command) noexcept {
     if (!state_->controls.TryEnqueue(slot, command) || !state_->control_order.TryEnqueue(slot))
       sys::Panic("control requeue failed");
