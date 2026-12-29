@@ -5,7 +5,6 @@
  */
 #pragma once
 
-#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -18,9 +17,9 @@
 #include <cstring>
 #include <expected>
 #include <new>
-#include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <uring/abi/uapi_io_uring.hpp>
 #include <uring/caps/required_caps.hpp>
 #include <uring/core/completion.hpp>
@@ -30,6 +29,7 @@
 #include <uring/core/user_data_token.hpp>
 #include <uring/error/uring_error.hpp>
 #include <uring/io/socket_dispatcher.hpp>
+#include <uring/io/socket_io_state.hpp>
 #include <uring/ops/core.hpp>
 #include <uring/ops/fs.hpp>
 #include <uring/ops/net.hpp>
@@ -39,104 +39,7 @@
 #include <uring/sys/uring_sys.hpp>
 #include <utility>
 
-namespace uring::core {
-using OpToken = uring::UserDataToken;
-using uring::Completion;
-using uring::Delivery;
-using uring::OperationKey;
-using uring::UserDataToken;
-}  // namespace uring::core
-
 namespace uring::io {
-using OpToken = uring::UserDataToken;
-template <class T, class E = UringErrorCode>
-using Result = std::expected<T, E>;
-
-struct SocketId {
-  std::uint32_t slot{0};
-  std::uint32_t generation{0};
-  [[nodiscard]] constexpr std::uint64_t Raw() const noexcept {
-    return (static_cast<std::uint64_t>(generation) << 32U) | static_cast<std::uint64_t>(slot);
-  }
-  friend constexpr bool operator==(SocketId, SocketId) noexcept = default;
-};
-
-struct SocketIoConfig {
-  std::uint8_t subsystem_id{1};
-  std::uint16_t receive_group{1};
-  std::uint16_t buffer_count{64};
-  std::uint32_t buffer_len{4096};
-  std::uint16_t send_buffer_count{64};
-  std::uint32_t send_buffer_len{4096};
-};
-
-enum class ReceiveMode : std::uint8_t { kOnce = 0, kMultishot = 1 };
-enum class SocketEventKind : std::uint8_t {
-  kReceived = 0,
-  kBufferUnavailable = 1,
-  kReadClosed = 2,
-  kSent = 3,
-  kSendReleased = 4,
-  kClosed = 5,
-  kFailed = 6,
-  kCancelled = 7,
-  kCanceled = 7,
-};
-
-template <std::size_t MaxRecvBuffers = 64>
-struct BasicSocketEvent {
-  SocketEventKind kind{SocketEventKind::kFailed};
-  SocketId socket{};
-  core::OpToken operation{};
-  std::optional<resources::BufferLease> data{};
-  std::size_t bytes{0};
-  bool more{false};
-  UringErrorCode error{};
-};
-using SocketEvent = BasicSocketEvent<64>;
-
-namespace detail {
-inline constexpr std::uint32_t kNullOpIndex = 0xffffffffU;
-enum class SocketSlotState : std::uint8_t { kFree = 0, kActive = 1, kDrainingInFlight = 2, kClosing = 3 };
-enum class TrackedOpKind : std::uint8_t { kNone = 0, kReceive = 1, kSend = 2, kSendZeroCopy = 3, kClose = 4 };
-
-struct SocketSlot {
-  int fd{-1};
-  std::uint32_t generation{1};
-  std::uint32_t next_free{0};
-  std::uint32_t head_op{kNullOpIndex};
-  std::uint32_t active_ops{0};
-  core::OpToken close_token{};
-  UringErrorCode close_error{};
-  SocketSlotState state{SocketSlotState::kFree};
-  bool close_cqe_seen{false};
-  bool owns_fd{false};
-};
-
-struct TrackedSocketOp {
-  core::OpToken token{};
-  SocketId socket{};
-  std::uint32_t prev_op{kNullOpIndex};
-  std::uint32_t next_op{kNullOpIndex};
-  std::int32_t primary_res{0};
-  std::uint16_t send_slot{0};
-  TrackedOpKind kind{TrackedOpKind::kNone};
-  bool primary_done{false};
-  bool notif_done{false};
-  bool active{false};
-};
-
-[[nodiscard]] constexpr std::size_t AlignUp(std::size_t value, std::size_t align) noexcept {
-  return (value + (align - 1U)) & ~(align - 1U);
-}
-
-[[nodiscard]] constexpr UringErrorCode ErrnoToUringError(int err) noexcept {
-  if (err <= 0) return UringErrorCode::kUnmappedErrno;
-  return SyscallError{static_cast<std::uint16_t>(err)}.code();
-}
-
-}  // namespace detail
-
 template <std::size_t MaxSockets = 64, std::size_t MaxRecvBuffers = 64, std::size_t MaxSendBuffers = 64>
   requires(MaxSockets > 0 && MaxRecvBuffers > 0 && std::has_single_bit(MaxRecvBuffers) && MaxSendBuffers > 0 &&
            MaxSendBuffers <= 65535U)
@@ -148,7 +51,6 @@ class BasicCompletionSocketIo {
  private:
   struct ArenaHeader {
     sys::MmapRegion self_mapping{};
-    sys::UniqueFd dup_ring_fd{};
     std::array<detail::SocketSlot, MaxSockets> sockets{};
     std::array<abi::IoUringBuf, MaxRecvBuffers> in_memory_descriptors{};
     resources::ProvidedBufferRing recv_ring{};
@@ -157,14 +59,12 @@ class BasicCompletionSocketIo {
   };
 
   ArenaHeader* header_{nullptr};
-  std::byte* recv_storage_{nullptr};
   std::byte* send_storage_{nullptr};
   SocketIoConfig config_{};
   std::uint32_t free_socket_head_{0};
   std::uint32_t active_sockets_{0};
   std::uint32_t active_ops_{0};
   std::uint16_t free_send_top_{0};
-  bool kernel_registered_ring_{false};
 
   constexpr BasicCompletionSocketIo() noexcept = default;
 
@@ -175,57 +75,28 @@ class BasicCompletionSocketIo {
   }
 
   void ReleaseArenaResources() noexcept {
-    if (header_ == nullptr) return;
-    const bool live_leases = header_->recv_ring.ActiveSliceCount() != 0U;
-    bool unregister_failed = false;
-    if (active_ops_ == 0U && kernel_registered_ring_ && header_->dup_ring_fd.valid()) {
-      const abi::IoUringBufReg unreg{.bgid = config_.receive_group};
-      const auto raw = sys::SysIoUringRegister(header_->dup_ring_fd.get(), abi::kUnregisterPbufRing, &unreg, 1U);
-      if (raw == 0) {
-        kernel_registered_ring_ = false;
-        static_cast<void>(header_->dup_ring_fd.reset());
-      } else {
-        unregister_failed = true;
-      }
+    auto* arena = std::exchange(header_, nullptr);
+    if (!arena || active_ops_ != 0U) return;
+    for (auto& slot : arena->sockets) {
+      if (slot.fd >= 0) ::close(std::exchange(slot.fd, -1));
     }
-    // In-flight DMA, a live BufferLease, or a failed dup-fd unregister must keep this mapping.
-    if (active_ops_ > 0U || live_leases || unregister_failed) {
-      header_ = nullptr;
-      recv_storage_ = nullptr;
-      send_storage_ = nullptr;
-      active_sockets_ = 0U;
-      active_ops_ = 0U;
-      free_send_top_ = 0U;
-      kernel_registered_ring_ = false;
-      return;
-    }
-    for (std::size_t i = 0; i < MaxSockets; ++i) {
-      auto& slot = header_->sockets[i];
-      if (slot.state != detail::SocketSlotState::kFree && slot.fd >= 0) {
-        ::close(slot.fd);
-        slot.fd = -1;
-        slot.owns_fd = false;
-        slot.state = detail::SocketSlotState::kFree;
-      }
-    }
-    sys::MmapRegion self_map = std::move(header_->self_mapping);
-    header_->~ArenaHeader();
-    header_ = nullptr;
-    recv_storage_ = nullptr;
-    send_storage_ = nullptr;
+    // Borrowed slices and failed deregistration both pin the arena.
+    if (arena->recv_ring.ActiveSliceCount() != 0U || !arena->recv_ring.Unregister()) return;
+    sys::MmapRegion self_map = std::move(arena->self_mapping);
+    arena->~ArenaHeader();
   }
 
   [[nodiscard]] constexpr detail::SocketSlot* LookupActiveSocket(SocketId id) noexcept {
     if (header_ == nullptr || id.slot >= MaxSockets) return nullptr;
     auto& slot = header_->sockets[id.slot];
-    return (slot.state == detail::SocketSlotState::kActive && slot.generation == id.generation && slot.fd >= 0) ? &slot
-                                                                                                                : nullptr;
+    return (slot.State() == detail::SocketSlotState::kActive && slot.generation == id.generation && slot.fd >= 0) ? &slot
+                                                                                                                  : nullptr;
   }
   [[nodiscard]] constexpr const detail::SocketSlot* LookupActiveSocket(SocketId id) const noexcept {
     if (header_ == nullptr || id.slot >= MaxSockets) return nullptr;
     const auto& slot = header_->sockets[id.slot];
-    return (slot.state == detail::SocketSlotState::kActive && slot.generation == id.generation && slot.fd >= 0) ? &slot
-                                                                                                                : nullptr;
+    return (slot.State() == detail::SocketSlotState::kActive && slot.generation == id.generation && slot.fd >= 0) ? &slot
+                                                                                                                  : nullptr;
   }
   [[nodiscard]] constexpr Result<std::uint16_t> AcquireSendSlot() noexcept {
     if (free_send_top_ == 0U) return std::unexpected(UringErrorCode::kNoBufferSpace);
@@ -246,9 +117,10 @@ class BasicCompletionSocketIo {
   constexpr void InsertTrackedOp(core::OpToken token, SocketId socket, detail::TrackedOpKind kind,
                                  std::uint16_t send_slot) noexcept {
     const std::uint32_t idx = Slot(token);
-    if (idx >= kMaxTrackedOps || socket.slot >= MaxSockets) return;
+    if (idx >= kMaxTrackedOps || socket.slot >= MaxSockets || Subsystem(token) != config_.subsystem_id)
+      sys::Panic("invalid armed socket token");
     auto& entry = header_->ops[idx];
-    if (entry.active) EraseTrackedOp(idx);
+    if (entry.Kind() != detail::TrackedOpKind::kNone) sys::Panic("socket token still active");
 
     auto& sock_slot = header_->sockets[socket.slot];
     const std::uint32_t old_head = sock_slot.head_op;
@@ -256,21 +128,21 @@ class BasicCompletionSocketIo {
                                     .socket = socket,
                                     .prev_op = detail::kNullOpIndex,
                                     .next_op = old_head,
-                                    .send_slot = send_slot,
-                                    .kind = kind,
-                                    .active = true};
+                                    .word = uarch::BitWord<detail::TrackedSpec>{}
+                                                .with<^^detail::TrackedSpec::send_slot>(send_slot)
+                                                .with<^^detail::TrackedSpec::kind>(kind)};
     if (old_head != detail::kNullOpIndex && old_head < kMaxTrackedOps) {
       header_->ops[old_head].prev_op = idx;
     }
     sock_slot.head_op = idx;
-    ++sock_slot.active_ops;
+    sock_slot.SetCount(sock_slot.Count() + 1U);
     ++active_ops_;
   }
 
   constexpr void EraseTrackedOp(std::uint32_t idx) noexcept {
     if (idx >= kMaxTrackedOps) return;
     auto& entry = header_->ops[idx];
-    if (!entry.active) return;
+    if (entry.Kind() == detail::TrackedOpKind::kNone) return;
 
     const SocketId socket = entry.socket;
     const std::uint32_t prev = entry.prev_op;
@@ -283,52 +155,44 @@ class BasicCompletionSocketIo {
     if (next != detail::kNullOpIndex && next < kMaxTrackedOps) {
       header_->ops[next].prev_op = prev;
     }
-    if (socket.slot < MaxSockets && header_->sockets[socket.slot].active_ops > 0U) {
-      --header_->sockets[socket.slot].active_ops;
+    if (socket.slot < MaxSockets && header_->sockets[socket.slot].Count() > 0U) {
+      auto& slot = header_->sockets[socket.slot];
+      slot.SetCount(slot.Count() - 1U);
     }
     entry = detail::TrackedSocketOp{};
     if (active_ops_ > 0U) --active_ops_;
   }
 
   void FinishCloseSlot(SocketId id) noexcept {
-    if (header_ == nullptr || id.slot >= MaxSockets) return;
     auto& slot = header_->sockets[id.slot];
-    if (slot.generation != id.generation || slot.state == detail::SocketSlotState::kFree) return;
-    // Linux drops the descriptor on every executed close result, including EIO and EINTR.
-    // kCanceled never executed close, so the adopted descriptor still needs a synchronous close.
-    if (slot.close_error == UringErrorCode::kCanceled && slot.owns_fd && slot.fd >= 0) {
-      [[maybe_unused]] const auto released = sys::Close(slot.fd);
-    }
-    slot.fd = -1;
-    slot.owns_fd = false;
-    slot.head_op = detail::kNullOpIndex;
-    slot.active_ops = 0U;
-    slot.close_token = {};
-    slot.close_error = {};
-    slot.close_cqe_seen = false;
-    slot.state = detail::SocketSlotState::kFree;
-    slot.generation = (slot.generation + 1U == 0U) ? 1U : (slot.generation + 1U);
-    slot.next_free = free_socket_head_;
+    const auto generation = slot.generation + 1U;
+    slot = detail::SocketSlot{.generation = generation == 0 ? 1U : generation, .next_free = free_socket_head_};
     free_socket_head_ = id.slot;
-    if (active_sockets_ > 0U) --active_sockets_;
+    --active_sockets_;
+  }
+
+  [[nodiscard]] Result<OpToken> ArmClose(SocketId id) noexcept {
+    auto& slot = header_->sockets[id.slot];
+    auto armed = slot.arm_close(slot.proactor, config_.subsystem_id, slot.fd);
+    slot.arm_close = nullptr;
+    slot.proactor = nullptr;
+    if (!armed) return std::unexpected(armed.error());
+    slot.SetState(detail::SocketSlotState::kClosing);
+    InsertTrackedOp(*armed, id, detail::TrackedOpKind::kClose, 0U);
+    return *armed;
   }
 
   template <class EmitFn>
-  void TryCompleteSocketClose(SocketId id, EmitFn& emit) noexcept {
-    if (header_ == nullptr || id.slot >= MaxSockets) return;
+  void TryCompleteSocketClose(SocketId id, EmitFn& __restrict emit) noexcept {
+    if (!header_) return;
     auto& slot = header_->sockets[id.slot];
-    if (slot.generation != id.generation) return;
-    if ((slot.state == detail::SocketSlotState::kClosing || slot.state == detail::SocketSlotState::kDrainingInFlight) &&
-        slot.close_cqe_seen && slot.active_ops == 0U) {
-      const core::OpToken close_tok = slot.close_token;
-      const UringErrorCode close_err = slot.close_error;
-      FinishCloseSlot(id);
-      if (close_err != UringErrorCode{}) {
-        emit(MakeEvent(SocketEventKind::kFailed, id, close_tok, 0U, false, close_err));
-      } else {
-        emit(MakeEvent(SocketEventKind::kClosed, id, close_tok));
-      }
-    }
+    if (slot.generation != id.generation || slot.State() != detail::SocketSlotState::kDrainingInFlight || slot.Count() != 0U)
+      return;
+    if (ArmClose(id)) return;
+    // No SQE can still reference the descriptor if the deferred close cannot be armed.
+    ::close(slot.fd);
+    FinishCloseSlot(id);
+    emit(MakeEvent(SocketEventKind::kClosed, id, kNullToken));
   }
 
  public:
@@ -337,27 +201,23 @@ class BasicCompletionSocketIo {
 
   constexpr BasicCompletionSocketIo(BasicCompletionSocketIo&& other) noexcept
       : header_(std::exchange(other.header_, nullptr)),
-        recv_storage_(std::exchange(other.recv_storage_, nullptr)),
         send_storage_(std::exchange(other.send_storage_, nullptr)),
         config_(other.config_),
         free_socket_head_(other.free_socket_head_),
         active_sockets_(std::exchange(other.active_sockets_, 0U)),
         active_ops_(std::exchange(other.active_ops_, 0U)),
-        free_send_top_(std::exchange(other.free_send_top_, 0U)),
-        kernel_registered_ring_(std::exchange(other.kernel_registered_ring_, false)) {}
+        free_send_top_(std::exchange(other.free_send_top_, 0U)) {}
 
   constexpr BasicCompletionSocketIo& operator=(BasicCompletionSocketIo&& other) noexcept {
     if (this != &other) {
       ReleaseArenaResources();
       header_ = std::exchange(other.header_, nullptr);
-      recv_storage_ = std::exchange(other.recv_storage_, nullptr);
       send_storage_ = std::exchange(other.send_storage_, nullptr);
       config_ = other.config_;
       free_socket_head_ = other.free_socket_head_;
       active_sockets_ = std::exchange(other.active_sockets_, 0U);
       active_ops_ = std::exchange(other.active_ops_, 0U);
       free_send_top_ = std::exchange(other.free_send_top_, 0U);
-      kernel_registered_ring_ = std::exchange(other.kernel_registered_ring_, false);
     }
     return *this;
   }
@@ -366,21 +226,31 @@ class BasicCompletionSocketIo {
 
   template <class ProactorType>
   [[nodiscard]] static Result<BasicCompletionSocketIo> Create(ProactorType& proactor, SocketIoConfig cfg = {}) noexcept {
+    using Backend = std::remove_cvref_t<decltype(proactor.Backend())>;
+    if constexpr (!std::same_as<Backend, ring::ScriptedRing>) {
+      if (proactor.Backend().Fd() < 0) return std::unexpected(UringErrorCode::kNotSupported);
+    }
     if (proactor.Config().mode.UsesIoPoll()) return std::unexpected(UringErrorCode::kInvalid);
     if constexpr (requires { ProactorType::kCapacity; }) {
       static_assert(ProactorType::kCapacity <= kMaxTrackedOps,
                     "Proactor capacity exceeds CompletionSocketIo tracked operation table");
     }
+    if (cfg.subsystem_id == kInternalSubsystemId || cfg.subsystem_id == kMailboxSubsystemId ||
+        MaxRecvBuffers > resources::ProvidedBufferRing::kMaxIncrementalEntries || MaxSockets > UINT32_MAX)
+      return std::unexpected(UringErrorCode::kInvalid);
     cfg.buffer_count = static_cast<std::uint16_t>(MaxRecvBuffers);
     cfg.send_buffer_count = static_cast<std::uint16_t>(MaxSendBuffers);
     if (cfg.buffer_len == 0U || cfg.send_buffer_len == 0U) {
       return std::unexpected(UringErrorCode::kInvalid);
     }
 
-    const std::size_t header_bytes = detail::AlignUp(sizeof(ArenaHeader), 64U);
-    const std::size_t recv_bytes = detail::AlignUp(MaxRecvBuffers * static_cast<std::size_t>(cfg.buffer_len), 64U);
-    const std::size_t send_bytes = detail::AlignUp(MaxSendBuffers * static_cast<std::size_t>(cfg.send_buffer_len), 64U);
-    const std::size_t total_bytes = header_bytes + recv_bytes + send_bytes;
+    auto header_bytes = detail::AlignedBytes(1, sizeof(ArenaHeader));
+    auto recv_bytes = detail::AlignedBytes(MaxRecvBuffers, cfg.buffer_len);
+    auto send_bytes = detail::AlignedBytes(MaxSendBuffers, cfg.send_buffer_len);
+    std::size_t total_bytes{};
+    if (!header_bytes || !recv_bytes || !send_bytes || __builtin_add_overflow(*header_bytes, *recv_bytes, &total_bytes) ||
+        __builtin_add_overflow(total_bytes, *send_bytes, &total_bytes))
+      return std::unexpected(UringErrorCode::kOverflow);
 
     auto region = sys::MmapRegion::Map(nullptr, total_bytes, sys::kProtRead | sys::kProtWrite,
                                        sys::kMapPrivate | sys::kMapAnonymous, -1, 0U);
@@ -390,8 +260,7 @@ class BasicCompletionSocketIo {
     auto* base = region->bytes().data();
     io.header_ = ::new (static_cast<void*>(base)) ArenaHeader();
     io.header_->self_mapping = std::move(*region);
-    io.recv_storage_ = base + header_bytes;
-    io.send_storage_ = base + header_bytes + recv_bytes;
+    io.send_storage_ = base + *header_bytes + *recv_bytes;
     io.config_ = cfg;
     io.free_socket_head_ = 0U;
     io.active_sockets_ = 0U;
@@ -402,7 +271,6 @@ class BasicCompletionSocketIo {
           .fd = -1,
           .generation = 1U,
           .next_free = (i + 1U < MaxSockets) ? static_cast<std::uint32_t>(i + 1U) : static_cast<std::uint32_t>(MaxSockets),
-          .state = detail::SocketSlotState::kFree,
       };
     }
 
@@ -411,53 +279,33 @@ class BasicCompletionSocketIo {
     }
     io.free_send_top_ = static_cast<std::uint16_t>(MaxSendBuffers);
 
-    const std::span<std::byte> recv_span{io.recv_storage_, MaxRecvBuffers * static_cast<std::size_t>(cfg.buffer_len)};
-    if constexpr (requires { proactor.Backend().Fd(); }) {
-      const int bfd = proactor.Backend().Fd();
-      if (bfd >= 0) {
-        const int dup_fd = ::fcntl(bfd, F_DUPFD_CLOEXEC, 0);
-        if (dup_fd < 0) return std::unexpected(detail::ErrnoToUringError(errno));
-        auto adopted_dup = sys::UniqueFd::Adopt(dup_fd);
-        if (!adopted_dup) return std::unexpected(adopted_dup.error());
-
-        auto ring =
-            resources::ProvidedBufferRing::CreateKernelMapped(proactor.Backend(), static_cast<std::uint32_t>(MaxRecvBuffers),
-                                                              cfg.buffer_len, cfg.receive_group, recv_span, false);
-        if (!ring) return std::unexpected(ring.error());
-        io.header_->dup_ring_fd = std::move(*adopted_dup);
-        io.header_->recv_ring = std::move(*ring);
-        io.kernel_registered_ring_ = true;
-        return io;
-      }
+    const std::span<std::byte> recv_span{base + *header_bytes, MaxRecvBuffers * static_cast<std::size_t>(cfg.buffer_len)};
+    if constexpr (std::same_as<Backend, ring::ScriptedRing>) {
+      auto ring = resources::ProvidedBufferRing::CreateInMemory(io.header_->in_memory_descriptors, recv_span, cfg.buffer_len,
+                                                                cfg.receive_group);
+      if (!ring) return std::unexpected(ring.error());
+      io.header_->recv_ring = std::move(*ring);
+    } else {
+      auto ring = resources::ProvidedBufferRing::CreateKernelMapped(
+          proactor.Backend(), static_cast<std::uint32_t>(MaxRecvBuffers), cfg.buffer_len, cfg.receive_group, recv_span);
+      if (!ring) return std::unexpected(ring.error());
+      io.header_->recv_ring = std::move(*ring);
     }
-
-    auto ring = resources::ProvidedBufferRing::CreateInMemory(std::span<abi::IoUringBuf>{io.header_->in_memory_descriptors},
-                                                              recv_span, cfg.buffer_len, cfg.receive_group, false);
-    if (!ring) return std::unexpected(ring.error());
-    io.header_->recv_ring = std::move(*ring);
     return io;
   }
 
   template <class ProactorType>
-  [[nodiscard]] Result<void> Unregister(ProactorType& proactor) noexcept {
-    if (header_ == nullptr || !kernel_registered_ring_) return {};
-    if (active_ops_ > 0U || header_->recv_ring.ActiveSliceCount() != 0U) {
-      return std::unexpected(UringErrorCode::kBusy);
-    }
-    if constexpr (requires { header_->recv_ring.Unregister(proactor.Backend()); }) {
-      auto unregistered = header_->recv_ring.Unregister(proactor.Backend());
-      if (!unregistered) return unregistered;
-    }
-    kernel_registered_ring_ = false;
-    static_cast<void>(header_->dup_ring_fd.reset());
-    return {};
+  [[nodiscard]] Result<void> Unregister(ProactorType&) noexcept {
+    if (!header_) return {};
+    if (active_ops_ != 0U) return std::unexpected(UringErrorCode::kBusy);
+    return header_->recv_ring.Unregister();
   }
 
   template <class ProactorType>
   void CancelAll(ProactorType& proactor) noexcept {
     if (header_ == nullptr) return;
     for (std::size_t i = 0; i < kMaxTrackedOps; ++i) {
-      if (header_->ops[i].active) {
+      if (header_->ops[i].Kind() != detail::TrackedOpKind::kNone) {
         static_cast<void>(proactor.Cancel(header_->ops[i].token));
       }
     }
@@ -466,8 +314,14 @@ class BasicCompletionSocketIo {
   [[nodiscard]] constexpr const SocketIoConfig& Config() const noexcept { return config_; }
   [[nodiscard]] constexpr std::size_t SocketCount() const noexcept { return active_sockets_; }
   [[nodiscard]] constexpr std::size_t OperationCount() const noexcept { return active_ops_; }
-  [[nodiscard]] constexpr resources::ProvidedBufferRing& RecvRing() noexcept { return header_->recv_ring; }
-  [[nodiscard]] constexpr const resources::ProvidedBufferRing& RecvRing() const noexcept { return header_->recv_ring; }
+  [[nodiscard]] constexpr resources::ProvidedBufferRing& RecvRing() noexcept {
+    if (!header_) sys::Panic("moved socket arena");
+    return header_->recv_ring;
+  }
+  [[nodiscard]] constexpr const resources::ProvidedBufferRing& RecvRing() const noexcept {
+    if (!header_) sys::Panic("moved socket arena");
+    return header_->recv_ring;
+  }
 
   [[nodiscard]] static constexpr caps::RequiredCaps RequiredCaps() noexcept {
     return caps::RequiredCaps::For<abi::kOpRecv, abi::kOpSend, abi::kOpSendZc, abi::kOpClose>();
@@ -483,14 +337,7 @@ class BasicCompletionSocketIo {
     auto& slot = header_->sockets[idx];
     free_socket_head_ = slot.next_free;
     slot.fd = fd.release();
-    slot.owns_fd = true;
-    slot.head_op = detail::kNullOpIndex;
-    slot.active_ops = 0U;
-    slot.close_token = {};
-    slot.close_error = {};
-    slot.close_cqe_seen = false;
-    slot.state = detail::SocketSlotState::kActive;
-    if (slot.generation == 0U) slot.generation = 1U;
+    slot.SetState(detail::SocketSlotState::kActive);
     ++active_sockets_;
     return SocketId{.slot = idx, .generation = slot.generation};
   }
@@ -510,6 +357,7 @@ class BasicCompletionSocketIo {
     if (slot == nullptr) return std::unexpected(UringErrorCode::kBadFd);
 
     Result<core::OpToken> armed{std::unexpected(UringErrorCode::kInvalid)};
+    if (header_->recv_ring.RingEntries() == 0U) return std::unexpected(UringErrorCode::kBadRing);
     if (mode == ReceiveMode::kOnce) {
       const auto op = ops::Recv{{.fd = slot->fd,
                                  .address = 0ULL,
@@ -602,52 +450,44 @@ class BasicCompletionSocketIo {
   [[nodiscard]] auto MakeDispatcher(Emit&& emit) noexcept {
     return SocketDispatcher<BasicCompletionSocketIo, std::decay_t<Emit>>{*this, std::forward<Emit>(emit)};
   }
+  // A null token means close is deferred. Even after a cancellation error,
+  // the proactor must remain at the same address until the socket drains.
   template <class ProactorType>
   [[nodiscard]] Result<core::OpToken> CloseSocket(ProactorType& proactor, SocketId id) noexcept {
     auto* slot = LookupActiveSocket(id);
     if (slot == nullptr) return std::unexpected(UringErrorCode::kBadFd);
 
-    slot->state = (slot->active_ops > 0U) ? detail::SocketSlotState::kDrainingInFlight : detail::SocketSlotState::kClosing;
-    const auto op = ops::PrepareClose(slot->fd);
-    auto armed = proactor.Arm(config_.subsystem_id, op);
-    if (!armed) {
-      slot->state = detail::SocketSlotState::kActive;
-      return std::unexpected(armed.error());
+    slot->proactor = &proactor;
+    slot->arm_close = [](void* context, std::uint8_t subsystem, int fd) noexcept -> Result<OpToken> {
+      return static_cast<ProactorType*>(context)->Arm(subsystem, ops::PrepareClose(fd));
+    };
+    if (slot->Count() == 0U) return ArmClose(id);
+    slot->SetState(detail::SocketSlotState::kDrainingInFlight);
+    UringErrorCode error{};
+    for (auto cur = slot->head_op; cur != detail::kNullOpIndex; cur = header_->ops[cur].next_op) {
+      auto cancel = proactor.Cancel(header_->ops[cur].token);
+      if (!cancel && error == UringErrorCode{}) error = cancel.error();
     }
-
-    // Cancel every armed operation on this socket so multishot receives release their kernel file
-    // reference and drain before the slot is recycled.
-    std::uint32_t cur = slot->head_op;
-    while (cur != detail::kNullOpIndex && cur < kMaxTrackedOps) {
-      const auto& tracked = header_->ops[cur];
-      const std::uint32_t next = tracked.next_op;
-      if (tracked.active) static_cast<void>(proactor.Cancel(tracked.token));
-      cur = next;
-    }
-
-    slot->state = detail::SocketSlotState::kClosing;
-    slot->close_cqe_seen = false;
-    slot->close_error = {};
-    slot->close_token = *armed;
-    InsertTrackedOp(*armed, id, detail::TrackedOpKind::kClose, 0U);
-    return *armed;
+    if (error != UringErrorCode{}) return std::unexpected(error);
+    return kNullToken;
   }
 
   template <class EmitFn>
     requires std::invocable<EmitFn&, Event>
-  void TranslateDelivery(const core::Delivery& d, EmitFn&& emit) noexcept {
+  void TranslateDelivery(const core::Delivery& __restrict d, EmitFn&& __restrict emit) noexcept {
     const core::OpToken d_tok = d.completion.token;
     if (header_ == nullptr || Subsystem(d_tok) != config_.subsystem_id) return;
 
     const std::uint32_t idx = Slot(d_tok);
     if (idx >= kMaxTrackedOps) return;
     auto& tracked = header_->ops[idx];
-    if (!tracked.active || tracked.token != d_tok) return;
+    if (tracked.token != d_tok || d_tok == kNullToken) return;
 
     const core::OpToken token = tracked.token;
     const SocketId socket = tracked.socket;
-    const detail::TrackedOpKind kind = tracked.kind;
-    const std::uint16_t send_slot = tracked.send_slot;
+    uarch::mem::prefetch_read<uarch::mem::L1>(header_->sockets[socket.slot]);
+    const detail::TrackedOpKind kind = tracked.Kind();
+    const std::uint16_t send_slot = tracked.word.template get<^^detail::TrackedSpec::send_slot>();
     const std::int32_t res = d.completion.result;
     const std::uint32_t flags = d.completion.flags;
     const bool more = (flags & abi::kCqeMore) != 0U;
@@ -710,8 +550,8 @@ class BasicCompletionSocketIo {
 
       case detail::TrackedOpKind::kSendZeroCopy: {
         if (notif) {
-          tracked.notif_done = true;
-          if (!tracked.primary_done) return;
+          tracked.word = tracked.word.template with<^^detail::TrackedSpec::notif_done>(true);
+          if (!tracked.word.template get<^^detail::TrackedSpec::primary_done>()) return;
           EraseTrackedOp(idx);
           ReleaseSendSlot(send_slot);
           emit(MakeEvent(SocketEventKind::kSendReleased, socket, token));
@@ -719,9 +559,8 @@ class BasicCompletionSocketIo {
           return;
         }
 
-        tracked.primary_done = true;
-        tracked.primary_res = res;
-        const bool wait_for_notif = more && !tracked.notif_done;
+        tracked.word = tracked.word.template with<^^detail::TrackedSpec::primary_done>(true);
+        const bool wait_for_notif = more && !tracked.word.template get<^^detail::TrackedSpec::notif_done>();
         if (!wait_for_notif) {
           EraseTrackedOp(idx);
           ReleaseSendSlot(send_slot);
@@ -746,25 +585,24 @@ class BasicCompletionSocketIo {
 
       case detail::TrackedOpKind::kClose: {
         EraseTrackedOp(idx);
-        if (socket.slot < MaxSockets && header_->sockets[socket.slot].generation == socket.generation) {
-          auto& slot = header_->sockets[socket.slot];
-          slot.close_cqe_seen = true;
-          slot.close_token = token;
-          slot.close_error = (res < 0) ? detail::ErrnoToUringError(-res) : UringErrorCode{};
-          TryCompleteSocketClose(socket, emit);
-        }
+        // Only cancellation guarantees that Linux did not execute close.
+        if (res == -ECANCELED) ::close(header_->sockets[socket.slot].fd);
+        FinishCloseSlot(socket);
+        if (res < 0)
+          emit(MakeEvent(SocketEventKind::kFailed, socket, token, 0U, false, detail::ErrnoToUringError(-res)));
+        else
+          emit(MakeEvent(SocketEventKind::kClosed, socket, token));
         return;
       }
-
       case detail::TrackedOpKind::kNone:
-      default:
-        return;
+        break;
     }
+    sys::Panic("invalid tracked socket operation");
   }
 
   template <class EmitFn>
     requires std::invocable<EmitFn&, Event>
-  void TranslateBatch(std::span<const core::Delivery> batch, EmitFn&& emit) noexcept {
+  void TranslateBatch(std::span<const core::Delivery> batch, EmitFn&& __restrict emit) noexcept {
     for (const auto& d : batch) {
       TranslateDelivery(d, emit);
     }

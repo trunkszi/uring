@@ -2,11 +2,16 @@
  */
 #pragma once
 
+#include <fcntl.h>
+
 #include <array>
 #include <atomic>
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <new>
 #include <span>
 #include <uarch/primitives.hpp>
 #include <uring/abi/uapi_io_uring.hpp>
@@ -15,85 +20,79 @@
 #include <uring/sys/syscall.hpp>
 #include <utility>
 
+namespace uring::ring {
+class ScriptedRing;
+}
+
 namespace uring::resources {
 
 class ProvidedBufferRing;
 
 class BufferLease final {
-  ProvidedBufferRing* owner_{nullptr};
-  std::span<std::byte> first_span_{};
-  std::uint32_t total_bytes_{0U};
-  std::uint16_t start_bid_{0U};
-  std::uint16_t start_slot_{0U};
-  std::uint16_t buffer_count_{0U};
-  bool has_more_{false};
-  bool active_{false};
-
+  struct Spec {
+    using Word = std::uint64_t;
+    std::uint32_t bytes[[= uarch::bits::Field{0, 32}]];
+    std::uint16_t bid[[= uarch::bits::Field{32, 10}]];
+    std::uint16_t count[[= uarch::bits::Field{42, 11}]];
+    bool more[[= uarch::bits::Flag{53}]];
+  };
+  struct Storage {
+    ProvidedBufferRing* owner{};
+    std::span<std::byte> first{};
+    uarch::BitWord<Spec> word{};
+  };
+  static_assert(uarch::NoPadding<Storage> && sizeof(Storage) == 32);
+  Storage storage_{};
   friend class ProvidedBufferRing;
 
-  constexpr BufferLease(ProvidedBufferRing* owner, std::span<std::byte> first_span, std::uint32_t total_bytes,
-                        std::uint16_t start_bid, std::uint16_t start_slot, std::uint16_t buffer_count, bool has_more) noexcept
-      : owner_(owner),
-        first_span_(first_span),
-        total_bytes_(total_bytes),
-        start_bid_(start_bid),
-        start_slot_(start_slot),
-        buffer_count_(buffer_count),
-        has_more_(has_more),
-        active_(true) {}
+  constexpr BufferLease(ProvidedBufferRing* owner, std::span<std::byte> first_span, std::uint32_t bytes, std::uint16_t bid,
+                        std::uint16_t count, bool more) noexcept
+      : storage_{owner, first_span,
+                 uarch::BitWord<Spec>{}
+                     .with<^^Spec::bytes>(bytes)
+                     .with<^^Spec::bid>(bid)
+                     .with<^^Spec::count>(count)
+                     .with<^^Spec::more>(more)} {}
 
  public:
   constexpr BufferLease() noexcept = default;
   BufferLease(const BufferLease&) = delete;
   BufferLease& operator=(const BufferLease&) = delete;
 
-  constexpr BufferLease(BufferLease&& other) noexcept
-      : owner_(std::exchange(other.owner_, nullptr)),
-        first_span_(std::exchange(other.first_span_, {})),
-        total_bytes_(std::exchange(other.total_bytes_, 0U)),
-        start_bid_(std::exchange(other.start_bid_, 0U)),
-        start_slot_(std::exchange(other.start_slot_, 0U)),
-        buffer_count_(std::exchange(other.buffer_count_, 0U)),
-        has_more_(std::exchange(other.has_more_, false)),
-        active_(std::exchange(other.active_, false)) {}
-
+  constexpr BufferLease(BufferLease&& other) noexcept : storage_(std::exchange(other.storage_, {})) {}
   constexpr BufferLease& operator=(BufferLease&& other) noexcept {
     if (this != &other) {
       Release();
-      owner_ = std::exchange(other.owner_, nullptr);
-      first_span_ = std::exchange(other.first_span_, {});
-      total_bytes_ = std::exchange(other.total_bytes_, 0U);
-      start_bid_ = std::exchange(other.start_bid_, 0U);
-      start_slot_ = std::exchange(other.start_slot_, 0U);
-      buffer_count_ = std::exchange(other.buffer_count_, 0U);
-      has_more_ = std::exchange(other.has_more_, false);
-      active_ = std::exchange(other.active_, false);
+      storage_ = std::exchange(other.storage_, {});
     }
     return *this;
   }
 
   constexpr ~BufferLease() noexcept { Release(); }
 
-  [[nodiscard]] constexpr bool IsActive() const noexcept { return active_; }
-  [[nodiscard]] constexpr std::uint16_t Bid() const noexcept { return start_bid_; }
-  [[nodiscard]] constexpr std::uint16_t BufferId() const noexcept { return start_bid_; }
-  [[nodiscard]] constexpr std::uint16_t BufferCount() const noexcept { return buffer_count_; }
-  [[nodiscard]] constexpr std::uint32_t TotalBytes() const noexcept { return total_bytes_; }
-  [[nodiscard]] constexpr bool HasMore() const noexcept { return has_more_; }
-  [[nodiscard]] constexpr std::span<std::byte> Bytes() const noexcept { return first_span_; }
-  [[nodiscard]] constexpr std::span<std::byte> Span() const noexcept { return first_span_; }
+  [[nodiscard]] constexpr bool IsActive() const noexcept { return storage_.owner != nullptr; }
+  [[nodiscard]] constexpr std::uint16_t Bid() const noexcept { return storage_.word.get<^^Spec::bid>(); }
+  [[nodiscard]] constexpr std::uint16_t BufferId() const noexcept { return storage_.word.get<^^Spec::bid>(); }
+  [[nodiscard]] constexpr std::uint16_t BufferCount() const noexcept { return storage_.word.get<^^Spec::count>(); }
+  [[nodiscard]] constexpr std::uint32_t TotalBytes() const noexcept { return storage_.word.get<^^Spec::bytes>(); }
+  [[nodiscard]] constexpr bool HasMore() const noexcept { return storage_.word.get<^^Spec::more>(); }
+  [[nodiscard]] constexpr std::span<std::byte> Bytes() const noexcept { return storage_.first; }
+  [[nodiscard]] constexpr std::span<std::byte> Span() const noexcept { return storage_.first; }
   [[nodiscard]] constexpr std::uint16_t BufferIdAt(std::size_t index) const noexcept;
   [[nodiscard]] constexpr std::span<std::byte> SpanAt(std::size_t index) const noexcept;
 
   constexpr void Release() noexcept;
 };
 
+static_assert(sizeof(BufferLease) == 32);
 class ProvidedBufferRing final {
  public:
   static constexpr std::size_t kMaxIncrementalEntries = 1024U;
+  static_assert(kMaxIncrementalEntries <= (1U << 10U), "lease bid must fit its field");
 
  private:
   sys::MmapRegion mapped_ring_{};
+  sys::UniqueFd dup_ring_fd_{};
   abi::IoUringBuf* descriptors_{nullptr};
   std::byte* backing_base_{nullptr};
   std::uint32_t ring_entries_{0U};
@@ -152,6 +151,7 @@ class ProvidedBufferRing final {
 
   void Steal(ProvidedBufferRing& other) noexcept {
     if (other.ActiveSliceCount() != 0U) sys::Panic("moving a buffer ring with live leases");
+    dup_ring_fd_ = std::move(other.dup_ring_fd_);
     mapped_ring_ = std::move(other.mapped_ring_);
     descriptors_ = std::exchange(other.descriptors_, nullptr);
     backing_base_ = std::exchange(other.backing_base_, nullptr);
@@ -172,13 +172,16 @@ class ProvidedBufferRing final {
   }
 
  public:
-  constexpr ProvidedBufferRing() noexcept = default;
+  ProvidedBufferRing() noexcept = default;
+  ~ProvidedBufferRing() noexcept {
+    if (!Unregister()) sys::Panic("buffer ring cleanup failed");
+  }
   ProvidedBufferRing(const ProvidedBufferRing&) = delete;
   ProvidedBufferRing& operator=(const ProvidedBufferRing&) = delete;
   ProvidedBufferRing(ProvidedBufferRing&& other) noexcept { Steal(other); }
   ProvidedBufferRing& operator=(ProvidedBufferRing&& other) noexcept {
     if (this != &other) {
-      if (ActiveSliceCount() != 0U) sys::Panic("moving a buffer ring with live leases");
+      if (!Unregister()) sys::Panic("buffer ring replacement failed");
       Steal(other);
     }
     return *this;
@@ -193,6 +196,7 @@ class ProvidedBufferRing final {
   [[nodiscard]] static Result<ProvidedBufferRing> CreateInMemory(std::span<abi::IoUringBuf> descriptors,
                                                                  std::span<std::byte> backing_storage, std::uint32_t buf_stride,
                                                                  std::uint16_t bgid, bool incremental = false) noexcept {
+    if (descriptors.size() > kMaxIncrementalEntries) return std::unexpected(UringErrorCode::kInvalid);
     const auto entries = static_cast<std::uint32_t>(descriptors.size());
     if (entries == 0U || entries > kMaxIncrementalEntries || !std::has_single_bit(entries) || buf_stride == 0U ||
         backing_storage.size() < static_cast<std::size_t>(entries) * static_cast<std::size_t>(buf_stride)) {
@@ -221,6 +225,12 @@ class ProvidedBufferRing final {
         backing_storage.size() < static_cast<std::size_t>(ring_entries) * static_cast<std::size_t>(buf_stride)) {
       return std::unexpected(UringErrorCode::kInvalid);
     }
+    if constexpr (std::same_as<Ring, ring::ScriptedRing>) return std::unexpected(UringErrorCode::kNotSupported);
+    if (ring.Fd() < 0) return std::unexpected(UringErrorCode::kNotSupported);
+    auto dup = ToResult(sys::Syscall6(sys::kSysFcntl, static_cast<std::uint64_t>(ring.Fd()), F_DUPFD_CLOEXEC, 0));
+    if (!dup) return std::unexpected(dup.error());
+    auto owned = sys::UniqueFd::Adopt(static_cast<int>(*dup));
+    if (!owned) return std::unexpected(owned.error());
     abi::IoUringBufReg reg{
         .ring_addr = 0ULL,
         .ring_entries = ring_entries,
@@ -230,26 +240,25 @@ class ProvidedBufferRing final {
     auto reg_res = ring.Register(abi::kRegisterPbufRing, &reg, 1U);
     if (!reg_res) return std::unexpected(reg_res.error());
 
+    ProvidedBufferRing pbuf;
+    pbuf.dup_ring_fd_ = std::move(*owned);
+    pbuf.bgid_ = bgid;
     const std::size_t map_bytes = static_cast<std::size_t>(ring_entries) * sizeof(abi::IoUringBuf);
     const std::uint64_t map_offset = abi::kOffPbufRing | (static_cast<std::uint64_t>(bgid) << abi::kOffPbufShift);
     auto mapped = sys::MmapRegion::Map(nullptr, map_bytes, sys::kProtRead | sys::kProtWrite,
-                                       sys::kMapShared | sys::kMapPopulate, ring.Fd(), map_offset);
-    if (!mapped) {
-      const abi::IoUringBufReg unreg{.bgid = bgid};
-      static_cast<void>(ring.Register(abi::kUnregisterPbufRing, &unreg, 1U));
-      return std::unexpected(mapped.error());
-    }
-
-    ProvidedBufferRing pbuf;
+                                       sys::kMapShared | sys::kMapPopulate, pbuf.dup_ring_fd_.get(), map_offset);
+    if (!mapped) return std::unexpected(mapped.error());
     pbuf.mapped_ring_ = std::move(*mapped);
-    pbuf.descriptors_ = reinterpret_cast<abi::IoUringBuf*>(pbuf.mapped_ring_.bytes().data());
+    // The kernel cannot consume descriptors until the first tail publication.
+    auto* base = pbuf.mapped_ring_.bytes().data();
+    std::memmove(base, base, map_bytes);
+    pbuf.descriptors_ = std::launder(reinterpret_cast<abi::IoUringBuf*>(base));
     pbuf.backing_base_ = backing_storage.data();
     pbuf.ring_entries_ = ring_entries;
     pbuf.mask_ = ring_entries - 1U;
     pbuf.hist_mask_ = (ring_entries * 2U) - 1U;
     pbuf.buf_stride_ = buf_stride;
     pbuf.stride_div_ = *uarch::FastDivisorU32::try_new(buf_stride);
-    pbuf.bgid_ = bgid;
     pbuf.incremental_ = incremental;
     pbuf.PopulateInitialBuffers();
     return pbuf;
@@ -276,13 +285,13 @@ class ProvidedBufferRing final {
 
   [[nodiscard]] constexpr std::span<std::byte> BufferSpan(std::uint16_t bid, std::uint32_t len,
                                                           std::uint32_t offset = 0U) const noexcept {
-    if (backing_base_ == nullptr || bid >= ring_entries_) return {};
+    if (backing_base_ == nullptr || bid >= ring_entries_ || offset > buf_stride_ || len > buf_stride_ - offset) return {};
     std::byte* ptr = backing_base_ + (static_cast<std::size_t>(bid) * buf_stride_) + offset;
     return {ptr, len};
   }
 
   [[nodiscard]] Result<BufferLease> AcquireLease(std::int32_t cqe_res, std::uint32_t cqe_flags) noexcept {
-    if ((cqe_flags & abi::kCqeBuffer) == 0U || cqe_res < 0) {
+    if (descriptors_ == nullptr || (cqe_flags & abi::kCqeBuffer) == 0U || cqe_res < 0) {
       return std::unexpected(UringErrorCode::kInvalid);
     }
     const auto bid = static_cast<std::uint16_t>(cqe_flags >> abi::kCqeBufferShift);
@@ -302,13 +311,12 @@ class ProvidedBufferRing final {
     }
     kernel_done_[bid] = !has_more;
     ++active_leases_[bid];
-    const std::uint16_t start_slot = bid_to_slot_[static_cast<std::uint32_t>(bid) & mask_];
     std::byte* slice_start = backing_base_ + (static_cast<std::size_t>(bid) * buf_stride_) + offset;
-    return BufferLease(this, std::span<std::byte>(slice_start, bytes_used), bytes_used, bid, start_slot, 1U, has_more);
+    return BufferLease(this, std::span<std::byte>(slice_start, bytes_used), bytes_used, bid, 1U, has_more);
   }
 
   [[nodiscard]] Result<BufferLease> AcquireBundleLease(std::int32_t cqe_res, std::uint32_t cqe_flags) noexcept {
-    if ((cqe_flags & abi::kCqeBuffer) == 0U || cqe_res < 0 || buf_stride_ == 0U) {
+    if (descriptors_ == nullptr || (cqe_flags & abi::kCqeBuffer) == 0U || cqe_res < 0 || incremental_ || buf_stride_ == 0U) {
       return std::unexpected(UringErrorCode::kInvalid);
     }
     const auto start_bid = static_cast<std::uint16_t>(cqe_flags >> abi::kCqeBufferShift);
@@ -321,6 +329,9 @@ class ProvidedBufferRing final {
       return std::unexpected(UringErrorCode::kOverflow);
     }
     const std::uint16_t start_slot = bid_to_slot_[static_cast<std::uint32_t>(start_bid) & mask_];
+    const auto age = static_cast<std::uint16_t>(local_tail_ - start_slot);
+    if (age >= 2U * ring_entries_ || age < count || SlotBidAt(start_slot, 0) != start_bid)
+      return std::unexpected(UringErrorCode::kInvalid);
     if ((cqe_flags & abi::kCqeBufMore) != 0U) return std::unexpected(UringErrorCode::kInvalid);
     std::array<uarch::Bitmap64, kMaxIncrementalEntries / 64U> seen{};
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -343,7 +354,7 @@ class ProvidedBufferRing final {
     }
     const std::uint32_t first_len = total_bytes < buf_stride_ ? total_bytes : buf_stride_;
     std::byte* first_ptr = backing_base_ + (static_cast<std::size_t>(start_bid) * buf_stride_);
-    return BufferLease(this, std::span<std::byte>(first_ptr, first_len), total_bytes, start_bid, start_slot,
+    return BufferLease(this, std::span<std::byte>(first_ptr, first_len), total_bytes, start_bid,
                        static_cast<std::uint16_t>(count), false);
   }
 
@@ -376,55 +387,57 @@ class ProvidedBufferRing final {
     return status;
   }
 
-  template <class Ring>
-  [[nodiscard]] Result<void> Unregister(Ring& ring) noexcept {
+  [[nodiscard]] Result<void> Unregister() noexcept {
     if (ActiveSliceCount() != 0U) return std::unexpected(UringErrorCode::kBusy);
-    const abi::IoUringBufReg reg{.bgid = bgid_};
-    auto res = ring.Register(abi::kUnregisterPbufRing, &reg, 1U);
-    if (!res) return std::unexpected(res.error());
-    auto unmap = mapped_ring_.reset();
-    if (!unmap) return std::unexpected(unmap.error());
+    if (dup_ring_fd_.valid()) {
+      const abi::IoUringBufReg reg{.bgid = bgid_};
+      auto res = ToResult(sys::SysIoUringRegister(dup_ring_fd_.get(), abi::kUnregisterPbufRing, &reg, 1U));
+      if (!res) return std::unexpected(res.error());
+      descriptors_ = nullptr;
+      if (auto closed = dup_ring_fd_.reset(); !closed) return closed;
+    }
     descriptors_ = nullptr;
-    return {};
+    backing_base_ = nullptr;
+    ring_entries_ = 0;
+    return mapped_ring_.reset();
+  }
+
+  // The duplicated descriptor pins the original ring even after descriptor reuse.
+  template <class Ring>
+  [[nodiscard]] Result<void> Unregister(Ring&) noexcept {
+    return Unregister();
   }
 };
 
 constexpr std::uint16_t BufferLease::BufferIdAt(std::size_t index) const noexcept {
-  if (!active_ || owner_ == nullptr || index >= buffer_count_) {
+  if (storage_.owner == nullptr || index >= BufferCount()) {
     return 0U;
   }
   if (index == 0U) {
-    return start_bid_;
+    return storage_.word.get<^^Spec::bid>();
   }
-  return owner_->LeaseBidAt(start_bid_, static_cast<std::uint16_t>(index));
+  return storage_.owner->LeaseBidAt(Bid(), static_cast<std::uint16_t>(index));
 }
 
 constexpr std::span<std::byte> BufferLease::SpanAt(std::size_t index) const noexcept {
-  if (!active_ || owner_ == nullptr || index >= buffer_count_) {
+  if (storage_.owner == nullptr || index >= BufferCount()) {
     return {};
   }
   if (index == 0U) {
-    return first_span_;
+    return storage_.first;
   }
-  const std::uint32_t stride = owner_->BufferStride();
+  const std::uint32_t stride = storage_.owner->BufferStride();
   const std::uint32_t consumed_before = static_cast<std::uint32_t>(index) * stride;
-  const std::uint32_t remaining = total_bytes_ > consumed_before ? (total_bytes_ - consumed_before) : 0U;
+  const std::uint32_t remaining = TotalBytes() > consumed_before ? (TotalBytes() - consumed_before) : 0U;
   const std::uint32_t len = remaining < stride ? remaining : stride;
-  return owner_->BufferSpan(owner_->LeaseBidAt(start_bid_, static_cast<std::uint16_t>(index)), len);
+  return storage_.owner->BufferSpan(storage_.owner->LeaseBidAt(Bid(), static_cast<std::uint16_t>(index)), len);
 }
 
 constexpr void BufferLease::Release() noexcept {
-  if (active_ && owner_ != nullptr) {
-    owner_->RecycleFromLease(start_bid_, start_slot_, buffer_count_, has_more_);
+  if (storage_.owner != nullptr) {
+    storage_.owner->RecycleFromLease(Bid(), 0U, BufferCount(), HasMore());
   }
-  owner_ = nullptr;
-  first_span_ = {};
-  total_bytes_ = 0U;
-  start_bid_ = 0U;
-  start_slot_ = 0U;
-  buffer_count_ = 0U;
-  has_more_ = false;
-  active_ = false;
+  storage_ = {};
 }
 
 using BufferRing = ProvidedBufferRing;

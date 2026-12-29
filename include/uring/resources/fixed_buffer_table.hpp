@@ -135,7 +135,8 @@ class FixedBufferTable final {
   template <class Ring>
   [[nodiscard]] Result<std::uint32_t> UpdateBuffers(Ring& ring, std::uint32_t offset, std::span<const IoVec> iovecs,
                                                     std::span<const std::uint64_t> tags = {}) const noexcept {
-    if (iovecs.empty() || (!tags.empty() && tags.size() != iovecs.size())) {
+    if (iovecs.empty() || iovecs.size() > capacity_ || offset < base_offset_ ||
+        offset - base_offset_ > capacity_ - iovecs.size() || (!tags.empty() && tags.size() != iovecs.size())) {
       return std::unexpected(UringErrorCode::kInvalid);
     }
     const abi::IoUringRsrcUpdate2 upd{

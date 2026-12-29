@@ -4,6 +4,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <span>
 #include <uring/abi/uapi_io_uring.hpp>
 #include <uring/error/uring_error.hpp>
 #include <uring/sys/syscall.hpp>
@@ -40,22 +41,21 @@ class ZcrxRefillQueue final {
  public:
   constexpr ZcrxRefillQueue() noexcept = default;
 
-  constexpr ZcrxRefillQueue(std::uint32_t* head, std::uint32_t* tail, std::uint32_t ring_entries,
-                            abi::IoUringZcrxRqe* rqes) noexcept
+  constexpr ZcrxRefillQueue(std::uint32_t* head, std::uint32_t* tail, std::span<abi::IoUringZcrxRqe> rqes) noexcept
       : head_(head),
         tail_(tail),
-        ring_entries_(ring_entries),
-        mask_(ring_entries > 0U ? (ring_entries - 1U) : 0U),
-        rqes_(rqes),
-        local_tail_(tail != nullptr ? *tail : 0U),
+        ring_entries_(head && tail && rqes.size() <= UINT32_MAX && std::has_single_bit(rqes.size())
+                          ? static_cast<std::uint32_t>(rqes.size())
+                          : 0U),
+        mask_(ring_entries_ ? ring_entries_ - 1U : 0U),
+        rqes_(rqes.data()),
+        local_tail_(LoadAcquire(tail)),
         flushed_tail_(local_tail_) {}
 
-  ZcrxRefillQueue(std::uint32_t* head, std::uint32_t* tail, std::uint32_t entries, std::uint64_t* storage) noexcept
-      : ZcrxRefillQueue(head, tail, entries, reinterpret_cast<abi::IoUringZcrxRqe*>(storage)) {}
-
-  [[nodiscard]] static constexpr std::uint64_t MakeAreaToken(std::uint16_t area_id, std::uint64_t area_offset) noexcept {
-    const std::uint64_t high = (static_cast<std::uint64_t>(area_id) << abi::kZcrxAreaShift) & abi::kZcrxAreaMask;
-    return high | (area_offset & ~abi::kZcrxAreaMask);
+  [[nodiscard]] static constexpr Result<std::uint64_t> MakeAreaToken(std::uint16_t area_id,
+                                                                     std::uint64_t area_offset) noexcept {
+    if ((area_offset & abi::kZcrxAreaMask) != 0U) return std::unexpected(UringErrorCode::kInvalid);
+    return (static_cast<std::uint64_t>(area_id) << abi::kZcrxAreaShift) | area_offset;
   }
 
   [[nodiscard]] constexpr std::uint32_t FreeSlots() const noexcept {
@@ -65,16 +65,18 @@ class ZcrxRefillQueue final {
 
   [[nodiscard]] constexpr bool EnqueueAreaOffset(std::uint16_t area_id, std::uint64_t area_offset,
                                                  std::uint32_t length) noexcept {
-    if (rqes_ == nullptr || ring_entries_ == 0U || !std::has_single_bit(ring_entries_) || FreeSlots() == 0U) {
+    auto token = MakeAreaToken(area_id, area_offset);
+    if (!token || FreeSlots() == 0U) {
       return false;
     }
-    rqes_[local_tail_ & mask_] = {.off = MakeAreaToken(area_id, area_offset), .len = length, .pad = 0};
+    rqes_[local_tail_ & mask_] = {.off = *token, .len = length, .pad = 0};
     ++local_tail_;
     return true;
   }
 
   [[nodiscard]] constexpr std::uint32_t FlushTail() noexcept {
     const std::uint32_t count = local_tail_ - flushed_tail_;
+    if (count == 0U) return 0U;
     StoreRelease(tail_, local_tail_);
     flushed_tail_ = local_tail_;
     return count;

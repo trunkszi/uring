@@ -403,7 +403,8 @@ struct EventCollector {
   if (!io->Receive(*proactor, *id, ReceiveMode::kMultishot)) return false;
   if (!proactor->Drive(DriveMode::kPoll, collector)) return false;
 
-  if (!io->CloseSocket(*proactor, *id)) return false;
+  auto pending = io->CloseSocket(*proactor, *id);
+  if (!pending || *pending != uring::kNullToken) return false;
   bool saw_cancelled = false;
   bool saw_closed = false;
   for (int i = 0; i < 32 && (!saw_closed || proactor->InFlight() != 0U); ++i) {
@@ -502,20 +503,84 @@ struct EventCollector {
 }
 
 struct RecordingProactor {
-  struct BackendState {};
+  using BackendState = uring::ScriptedRing;
   BackendState backend{};
   uring::ProactorConfig config{};
   uring::abi::FlatSqe last{};
   std::uint32_t next{1};
+  std::uint32_t cancels{};
+  std::uint32_t reject_cancel{};
+  bool reject_close{};
   [[nodiscard]] const uring::ProactorConfig& Config() const noexcept { return config; }
   [[nodiscard]] auto& Backend() noexcept { return backend; }
   template <class Op>
   uring::Result<uring::UserDataToken> Arm(std::uint8_t id, const Op& op) noexcept {
     op.Encode(last);
+    if (last.opcode == uring::abi::kOpClose && reject_close) return std::unexpected(UringErrorCode::kSlabExhausted);
     return uring::MakeToken(next++, 0, id, 1);
   }
-  static uring::Result<void> Cancel(uring::UserDataToken) noexcept { return {}; }
+  uring::Result<void> Cancel(uring::UserDataToken) noexcept {
+    if (++cancels == reject_cancel) return std::unexpected(UringErrorCode::kBusy);
+    return {};
+  }
 };
+bool DeferredClose() {
+  for (bool fallback : {false, true}) {
+    RecordingProactor proactor;
+    auto sockets = CompletionSocketIo::Create(proactor);
+    UniqueFd left, right;
+    if (!sockets || !CreateUnixSocketPair(left, right)) return false;
+    int fd = left.get();
+    auto id = sockets->AdoptSocket(std::move(left));
+    if (!id) return false;
+    auto recv = sockets->Receive(proactor, *id);
+    auto send = sockets->SendZeroCopy(proactor, *id, "test");
+    if (!recv || !send) return false;
+    proactor.reject_cancel = fallback ? 2U : 0U;
+    proactor.reject_close = fallback;
+    auto result = sockets->CloseSocket(proactor, *id);
+    if (fallback ? (result || result.error() != UringErrorCode::kBusy) : (!result || *result != uring::kNullToken))
+      return false;
+    if (proactor.cancels != 2U || proactor.next != 3U || sockets->RawFd(*id)) return false;
+    unsigned closed = 0;
+    auto deliver = [&](uring::UserDataToken token, int res, unsigned flags) {
+      sockets->TranslateDelivery(Delivery{.key = {}, .completion = {token, res, flags}}, [&](const SocketEvent& ev) {
+        if (ev.kind == SocketEventKind::kClosed && ev.socket == *id) ++closed;
+      });
+    };
+    deliver(*send, 4, uring::abi::kCqeMore);
+    deliver(*recv, -ECANCELED, 0);
+    if (closed || sockets->OperationCount() != 1U || proactor.last.opcode == uring::abi::kOpClose || ::fcntl(fd, F_GETFD) < 0)
+      return false;
+    deliver(*send, 0, uring::abi::kCqeNotif);
+    if (proactor.last.opcode != uring::abi::kOpClose || proactor.last.fd != fd) return false;
+    if (!fallback) {
+      if (closed || sockets->OperationCount() != 1U || proactor.next != 4U || ::close(fd) != 0) return false;
+      deliver(uring::MakeToken(3, 0, 1, 1), 0, 0);
+    }
+    if (closed != 1U || sockets->OperationCount() != 0U || sockets->SocketCount() != 0U || ::fcntl(fd, F_GETFD) != -1 ||
+        errno != EBADF)
+      return false;
+  }
+  return true;
+}
+bool RejectRegisteredOnly() {
+  struct Backend {
+    int Fd() const noexcept { return -1; }
+    uring::Result<std::int64_t> Register(std::uint32_t, const void*, std::uint32_t) noexcept {
+      return std::unexpected(UringErrorCode::kInvalid);
+    }
+  };
+  struct RegisteredOnly {
+    struct Backend backend;
+    uring::ProactorConfig config;
+    const auto& Config() const noexcept { return config; }
+    auto& Backend() noexcept { return backend; }
+  } proactor{};
+  auto sockets = CompletionSocketIo::Create(proactor);
+  return !sockets && sockets.error() == UringErrorCode::kNotSupported;
+}
+
 bool SocketErgonomics() {
   auto fail = [](int line) {
     std::fprintf(stderr, "SocketErgonomics failed at line %d\n", line);
@@ -523,6 +588,10 @@ bool SocketErgonomics() {
   };
   RecordingProactor proactor;
   SocketIoConfig config{};
+  for (auto reserved : {0U, 255U}) {
+    config.subsystem_id = static_cast<std::uint8_t>(reserved);
+    if (CompletionSocketIo::Create(proactor, config)) return fail(__LINE__);
+  }
   config.subsystem_id = 11;
   auto sockets = CompletionSocketIo::Create(proactor, config);
   auto fd = UniqueFd::Adopt(::open("/dev/null", O_RDWR | O_CLOEXEC));
@@ -608,11 +677,15 @@ bool SocketErgonomics() {
   if (!sockets) return false;
   auto lease = sockets->RecvRing().AcquireLease(4, uring::abi::kCqeBuffer);
   if (!lease || sockets->RecvRing().ActiveSliceCount() != 1U) return false;
+  const int raw = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+  auto owned = UniqueFd::Adopt(raw);
+  if (!owned || !sockets->AdoptSocket(std::move(*owned))) return false;
   auto held = std::move(*lease);
   {
     auto doomed = std::move(*sockets);
     static_cast<void>(doomed);
   }
+  if (::fcntl(raw, F_GETFD) != -1 || errno != EBADF) return false;
   if (held.Bytes().size() != 4U) return false;
   held.Bytes()[0] = std::byte{0x5a};
   if (held.Bytes()[0] != std::byte{0x5a}) return false;
@@ -640,8 +713,8 @@ bool SocketErgonomics() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (!SocketErgonomics() || !CanceledCloseReleasesOwnedFd() || !ExecutedCloseErrorDoesNotCloseFdAgain() ||
-      !LiveLeaseOutlivesSocketIo() || !LiveLeaseBlocksUnregister())
+  if (!RejectRegisteredOnly() || !DeferredClose() || !SocketErgonomics() || !CanceledCloseReleasesOwnedFd() ||
+      !ExecutedCloseErrorDoesNotCloseFdAgain() || !LiveLeaseOutlivesSocketIo() || !LiveLeaseBlocksUnregister())
     return 3;
   if (argc > 1) {
     const std::string_view name(argv[1]);

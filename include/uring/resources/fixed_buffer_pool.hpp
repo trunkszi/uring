@@ -6,6 +6,7 @@
 
 #include <array>
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -19,6 +20,9 @@
 #include <uring/sys/uring_sys.hpp>
 #include <utility>
 
+namespace uring::ring {
+class ScriptedRing;
+}
 namespace uring::resources {
 
 enum class BufferState : std::uint8_t { kFree = 0, kRetired = 1, kCheckedOut = 2, kInFlight = 4, kQuarantined = 5 };
@@ -78,11 +82,11 @@ class FixedBufferPool final {
     bool disarmed{};
     ~Storage() noexcept {
       bool failed = false;
-      if (!disarmed && dup_ring_fd.valid()) {
+      if (pending == 0 && !disarmed && dup_ring_fd.valid()) {
         failed = !ToResult(sys::SysIoUringRegister(dup_ring_fd.get(), abi::kUnregisterBuffers, nullptr, 0));
       }
       if (pending != 0 || failed || disarmed) {
-        // Even successful unregister leaves references held by outstanding I/O.
+        // Unregister can block the only thread able to drain pending DMA.
         union RetainedMapping {
           sys::MmapRegion mapping;
           explicit RetainedMapping(sys::MmapRegion&& value) noexcept : mapping(std::move(value)) {}
@@ -160,7 +164,7 @@ class FixedBufferPool final {
     auto& s = *result->storage_;
     for (std::uint32_t i = 0; i < count; ++i) vectors[i] = {s.base + i * s.stride, buffer_len};
     sys::UniqueFd dup_ring_fd;
-    if constexpr (requires { ring.Fd(); }) {
+    if constexpr (!std::same_as<Ring, ring::ScriptedRing>) {
       const auto ring_fd = ring.Fd();
       if (ring_fd < 0) return std::unexpected(UringErrorCode::kNotSupported);
       auto duplicated = ToResult(sys::Syscall6(sys::kSysFcntl, static_cast<std::uint64_t>(ring_fd), F_DUPFD_CLOEXEC, 0));
@@ -195,6 +199,14 @@ class FixedBufferPool final {
       return std::unexpected(UringErrorCode::kInvalid);
     storage_->slots[buffer.index_].SetState(BufferState::kInFlight);
     ++storage_->pending;
+    return {};
+  }
+  // Only a failed Arm guarantees that no SQE can reference this checkout.
+  [[nodiscard]] Result<void> CancelInFlight(BufferHandle& buffer) noexcept {
+    if (!Matches(buffer) || storage_->slots[buffer.index_].State() != BufferState::kInFlight)
+      return std::unexpected(UringErrorCode::kInvalid);
+    storage_->slots[buffer.index_].SetState(BufferState::kCheckedOut);
+    --storage_->pending;
     return {};
   }
   [[nodiscard]] Result<void> Quarantine(const BufferHandle& buffer) noexcept {

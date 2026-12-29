@@ -221,6 +221,18 @@ using uring::ring::ScriptedRing;
   auto ring = KernelRing::Create(8U, RingMode::kStandard64_16);
   if (!ring) return false;
 
+  std::array<std::byte, 256> bytes{};
+  auto create = [&](std::uint16_t group) { return ProvidedBufferRing::CreateKernelMapped(*ring, 4, 64, group, bytes); };
+  {
+    auto first = create(13);
+    auto second = create(14);
+    if (!first || !second) return false;
+    *first = std::move(*second);
+    auto again = create(13);
+    if (!again || !again->Unregister(*ring)) return false;
+  }
+  if (!create(14)) return false;
+
   // FixedFileTable sparse registration + slot allocation
   FixedFileTable<64> file_table({0U, 8U});
   auto slot0 = file_table.AllocateSlot();
@@ -229,7 +241,7 @@ using uring::ring::ScriptedRing;
   if (!file_table.RegisterSparseFiles(*ring, 8U)) return false;
   if (!file_table.SetFileAllocRange(*ring, 2U, 6U)) return false;
   if (!file_table.UnregisterFiles(*ring)) return false;
-  if (!file_table.ReleaseSlot(*slot0)) return false;
+  if (file_table.FreeCount() != 8 || file_table.ReleaseSlot(*slot0)) return false;
 
   // FixedBufferTable registration + update + unregister
   FixedBufferTable<64> buf_table;
@@ -264,8 +276,8 @@ using uring::ring::ScriptedRing;
 
   std::uint32_t rq_head = 0;
   std::uint32_t rq_tail = 0;
-  std::array<std::uint64_t, 4> rqes{};
-  ZcrxRefillQueue zcrx_rq(&rq_head, &rq_tail, 4U, rqes.data());
+  std::array<uring::abi::IoUringZcrxRqe, 4> rqes{};
+  ZcrxRefillQueue zcrx_rq(&rq_head, &rq_tail, rqes);
   if (!zcrx_rq.EnqueueAreaOffset(2U, 4096U, 2048U) || zcrx_rq.FlushTail() != 1U) return false;
   return true;
 }
