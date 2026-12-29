@@ -11,6 +11,7 @@ namespace uring::sys {
 inline constexpr std::int64_t kSysClose = 3;
 inline constexpr std::int64_t kSysMmap = 9;
 inline constexpr std::int64_t kSysMunmap = 11;
+inline constexpr std::int64_t kSysRtSigprocmask = 14;
 inline constexpr std::int64_t kSysMincore = 27;
 inline constexpr long kSysNanosleep = 35;
 inline constexpr std::int64_t kSysGetpid = 39;
@@ -19,6 +20,8 @@ inline constexpr std::int64_t kSysFcntl = 72;
 inline constexpr std::int64_t kSysGettid = 186;
 inline constexpr std::int64_t kSysMemfdCreate = 319;
 inline constexpr long kSysStatx = 332;
+inline constexpr std::uint64_t kSigBlock = 0;
+inline constexpr std::uint64_t kSigSetMask = 2;
 [[noreturn, gnu::cold, gnu::noinline]] inline void Panic(
     std::string_view invariant, std::source_location location = std::source_location::current()) noexcept {
   std::fprintf(stderr, "uring invariant at %s:%u (%s): %.*s\n", location.file_name(), location.line(), location.function_name(),
