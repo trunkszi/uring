@@ -186,11 +186,12 @@ template <class Ring>
   if (!entered) {
     if (already_published && (entered.error() == UringErrorCode::kInterrupted || entered.error() == UringErrorCode::kAgain ||
                               entered.error() == UringErrorCode::kBusy))
-      return 0U;
+      return config.mode.UsesSqPoll() ? published : 0U;
     if (entered.error() == UringErrorCode::kTimerExpired) return std::unexpected(UringErrorCode::kTimedOut);
     return std::unexpected(entered.error());
   }
-  return *entered;
+  // SQPOLL consumes the published tail independently of the wakeup syscall.
+  return config.mode.UsesSqPoll() ? published : *entered;
 }
 template <class Ring>
 [[nodiscard]] Result<void> PollKernelOnly(Ring& ring, std::uint32_t minimum = 0,
@@ -241,12 +242,13 @@ class ProactorLoops {
     auto& self = Self();
     if (self.driving_ || self.in_callback_dispatch_) return std::unexpected(UringErrorCode::kReentrantDrive);
     if (self.Stage() == DrainStage::kClosed) return 0;
-    auto cancels = self.ProcessCancellations(self.state_->cancellations.Size());
-    if (!cancels) return std::unexpected(cancels.error());
+    auto cancels = self.ProcessCancellations();
     auto replay = self.Replay();
     auto submitted = EnterConfigured(self.Backend(), config_, 0, std::nullopt);
     if (!replay) return std::unexpected(replay.error());
-    return submitted;
+    if (!submitted) return std::unexpected(submitted.error());
+    if (!cancels) return std::unexpected(cancels.error());
+    return *cancels + *submitted;
   }
   template <class Dispatcher>
   [[nodiscard]] Result<std::uint32_t> PollCompletions(Dispatcher&& dispatcher) noexcept {
@@ -322,7 +324,8 @@ class ProactorLoops {
       }
       const auto before = self.Backend().Cq().SharedHead();
       auto progress = Tick(dispatcher);
-      if (!progress && progress.error() != UringErrorCode::kNoEntry) return std::unexpected(progress.error());
+      if (!progress && progress.error() != UringErrorCode::kNoEntry && progress.error() != UringErrorCode::kAgain)
+        return std::unexpected(progress.error());
       const bool harvested = (progress && *progress != 0) || self.Backend().Cq().SharedHead() != before;
       if (harvested) last_progress = clock.now();
       if (self.Stage() == DrainStage::kQuiescent) break;

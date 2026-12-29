@@ -30,11 +30,12 @@ template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
   return {};
 }
 template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
-[[nodiscard]] Result<void> BasicProactor<RingBackend, LogCapacity, LogDeferredCapacity>::SyncCancel(
+[[nodiscard]] Result<std::uint32_t> BasicProactor<RingBackend, LogCapacity, LogDeferredCapacity>::SyncCancel(
     UserDataToken token) noexcept {
-  [[maybe_unused]] const auto flushed = ring_.Sq().FlushTail();
+  const auto published = ring_.Sq().FlushTail();
   auto submitted = ring_.Submit();
   if (!submitted) return std::unexpected(submitted.error());
+
   abi::IoUringSyncCancelReg cancel{
       .addr = token.raw(), .timeout = this->bounded_shutdown_ ? abi::KernelTimespec{0, 0} : abi::KernelTimespec{-1, -1}};
   auto result = state_->resources.SyncCancel(ring_, cancel);
@@ -43,12 +44,14 @@ template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
   if (!result && result.error() != UringErrorCode::kNoEntry &&
       !(this->bounded_shutdown_ &&
         (result.error() == UringErrorCode::kTimerExpired || result.error() == UringErrorCode::kTimedOut)))
-    return result;
-  return {};
+    return std::unexpected(result.error());
+  return this->config_.mode.UsesSqPoll() ? published : *submitted;
 }
 template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
-[[nodiscard]] Result<void> BasicProactor<RingBackend, LogCapacity, LogDeferredCapacity>::ProcessCancellations(
-    std::uint32_t budget) noexcept {
+[[nodiscard]] Result<std::uint32_t>
+BasicProactor<RingBackend, LogCapacity, LogDeferredCapacity>::ProcessCancellations() noexcept {
+  std::uint32_t submitted = 0;
+  const auto budget = state_->cancellations.Size();
   for (std::uint32_t i = 0; i < budget && !state_->cancellations.Empty(); ++i) {
     const auto slot = state_->cancellations.Front();
     const auto token = state_->active[slot];
@@ -58,9 +61,7 @@ template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
         auto* intent = Intent(token);
         for (auto& member = intent->next_cancel; member < intent->count; ++member) {
           const auto target = ring::WithChainMember(token, member);
-          if ((h->template get<^^OpHeaderSpec::member_terminal_seen>() & (1U << member)) != 0 ||
-              ring_.Cq().TerminalPending(target))
-            continue;
+          if (!NeedsCancel(*h, target)) continue;
           auto entry = ring_.Sq().TryReserve64();
           if (entry) {
             ops::PrepareAsyncCancel(target).Encode(**entry);
@@ -70,6 +71,7 @@ template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
             // An unsubmitted token is invisible to the synchronous kernel cancellation path.
             auto result = SyncCancel(target);
             if (!result) return result;
+            submitted += *result;
           }
         }
         intent->next_cancel = 0;
@@ -78,7 +80,7 @@ template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
     const auto popped = state_->cancellations.PopFront();
     if (popped != slot) sys::Panic("cancel FIFO corrupt");
   }
-  return {};
+  return submitted;
 }
 template <class RingBackend, unsigned LogCapacity, unsigned LogDeferredCapacity>
 template <class Dispatcher>
@@ -115,13 +117,11 @@ template <class Dispatcher>
           for (auto& member = intent->next_cancel; member < intent->count; ++member) {
             const auto target = ring::WithChainMember(command->key.token, member);
             const auto* header = state_->slab.Header(Local(target));
-            if ((header->template get<^^OpHeaderSpec::member_terminal_seen>() & (1U << member)) != 0 ||
-                ring_.Cq().TerminalPending(target))
-              continue;
+            if (!NeedsCancel(*header, target)) continue;
             auto result = SyncCancel(target);
             if (!result) {
               RequeueControl(slot, *command);
-              return result;
+              return std::unexpected(result.error());
             }
           }
           intent->next_cancel = 0;
@@ -143,7 +143,7 @@ template <class Dispatcher>
       return {};
     };
     auto result = apply();
-    if (!result && first) first = result;
+    if (!result && (first || first.error() == UringErrorCode::kAgain)) first = result;
   }
   return first;
 }
@@ -216,7 +216,8 @@ template <class Dispatcher>
   if (!begun) return begun;
   for (std::size_t i = 0; i < max_drives && Stage() != DrainStage::kQuiescent; ++i) {
     auto drove = Drive(DriveMode::kPoll, dispatcher);
-    if (!drove && drove.error() != UringErrorCode::kNoEntry) return std::unexpected(drove.error());
+    if (!drove && drove.error() != UringErrorCode::kNoEntry && drove.error() != UringErrorCode::kAgain)
+      return std::unexpected(drove.error());
   }
   if (Stage() != DrainStage::kQuiescent) return std::unexpected(UringErrorCode::kDrainTimeout);
   return Close();
@@ -238,7 +239,7 @@ template <class Dispatcher>
   } driving{driving_};
   std::optional<UringErrorCode> error;
   auto remember = [&](const auto& result) noexcept {
-    if (!result && !error) error = result.error();
+    if (!result && (!error || *error == UringErrorCode::kAgain)) error = result.error();
   };
   if (Stage() == DrainStage::kStopping) {
     drain_.StartDraining();
@@ -251,7 +252,7 @@ template <class Dispatcher>
 
   auto controls = ApplyControls(dispatcher);
   remember(controls);
-  if (request.submit) remember(ProcessCancellations(state_->cancellations.Size()));
+  if (request.submit) remember(ProcessCancellations());
   auto replay = Replay();
   remember(replay);
   if (request.submit) {

@@ -1,7 +1,9 @@
+#include <fcntl.h>
 #include <sys/socket.h>
 
 #include <atomic>
 #include <cstring>
+#include <uring/ring/ring.hpp>
 #include <uring/sys/mmap_region.hpp>
 
 #include "../../consteval/ops/encoding_cases.hpp"
@@ -129,6 +131,39 @@ bool KernelSmoke() {
   return nop && *nop == 0 && written && *written == 9 && read && *read == 9 && input == output && mismatch &&
          *mismatch == -11 && wake && *wake == 0 && waitv && *waitv == -11;
 }
+constexpr bool CommandGroups() {
+  abi::FlatSqe base{};
+  abi::FlatSqe128 wide{};
+  PrepareUringCmdMultishot(1, 2, {}, abi::kUringCmdFixed, 19).Encode(base);
+  PrepareUringCmd128Multishot(1, 2, {}, abi::kUringCmdFixed, 23).Encode(wide);
+  return base.flags == abi::kSqeBufferSelect && wide.sqe.flags == abi::kSqeBufferSelect && base.buffer_index == 19 &&
+         wide.sqe.buffer_index == 23 && base.operation_flags == (abi::kUringCmdFixed | abi::kUringCmdMultishot) &&
+         wide.sqe.operation_flags == base.operation_flags;
+}
+static_assert(CommandGroups());
+bool KernelMultishotCommand() {
+  auto fd = sys::UniqueFd::Adopt(open("/dev/null", O_RDWR | O_CLOEXEC));
+  if (!fd) return false;
+  auto ring = KernelRing::Create(8, RingMode::kMixed64_128_16_32, abi::kSetupSubmitAll);
+  if (!ring) return false;
+  auto first = ring->Sq().TryReserve64();
+  auto second = ring->Sq().TryReserve128();
+  if (!first || !second) return false;
+  abi::FlatSqe128 wide{};
+  PrepareUringCmdMultishot(fd->get(), 0, {}).WithToken(MakeToken(1, 0, 1, 1)).Encode(**first);
+  PrepareUringCmd128Multishot(fd->get(), 0, {}).WithToken(MakeToken(2, 0, 1, 1)).Encode(wide);
+  second->Store(wide);
+  if (!ring->SubmitAndWait(2)) return false;
+  std::array<ring::ReapedCqe, 2> results{};
+  if (ring->Cq().ReapBatch(results) != 2) return false;
+  for (const auto& result : results) {
+    if (result.completion.result != 0) {
+      std::fprintf(stderr, "command %u returned %d\n", Slot(result.completion.token), result.completion.result);
+      return false;
+    }
+  }
+  return true;
+}
 bool KernelDirectFile() {
   auto ring = NativeRing::Open();
   if (!ring || !ring->RegisterSparseFiles()) return false;
@@ -205,6 +240,7 @@ bool ErgonomicBuffersAndFutex() {
   return sqe.addr() == ref->uaddr;
 }
 int main() {
+  if (!KernelMultishotCommand()) return 3;
   if (!ErgonomicBuffersAndFutex()) return 2;
   return DirectFileSlots() && KernelDirectFile() && ChainStampPreserved() && ops_test::AllEncodings() && ops_test::Variants() &&
                  WidePayload() && KernelSmoke()
