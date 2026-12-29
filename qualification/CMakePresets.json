@@ -1,0 +1,77 @@
+{
+  "version": 8,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "environment": {
+        "VCPKG_FORCE_SYSTEM_BINARIES": "1",
+        "VCPKG_MAX_CONCURRENCY": "4",
+        "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
+        "TMP": "${sourceDir}/build/${presetName}/tmp",
+        "TEMP": "${sourceDir}/build/${presetName}/tmp"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "CMAKE_CXX_SCAN_FOR_MODULES": false,
+        "CMAKE_SKIP_RPATH": true,
+        "CMAKE_TOOLCHAIN_FILE": "$penv{HOME}/.vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/qual-clang-glibc.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-linux-clang-glibc",
+        "VCPKG_HOST_TRIPLET": "x64-linux-gcc-glibc",
+        "VCPKG_OVERLAY_PORTS": "$penv{HOME}/.local/trunkszi/vcpkg",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/../cmake/triplets",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/${presetName}/vcpkg_installed",
+        "VCPKG_INSTALL_OPTIONS": "--no-print-usage"
+      }
+    },
+    {
+      "name": "qual-clang-release",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG -march=x86-64-v3 -fno-exceptions -fno-rtti",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -march=x86-64-v3",
+        "URING_QUAL_PROFILE": "release"
+      }
+    },
+    {
+      "name": "qual-clang-asan-fuzz",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_RELEASE": "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fsanitize-undefined-strip-path-components=-1 -fno-exceptions -fno-rtti",
+        "CMAKE_C_FLAGS_RELEASE": "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fsanitize-undefined-strip-path-components=-1",
+        "URING_QUAL_PROFILE": "asan-fuzz"
+      }
+    },
+    {
+      "name": "qual-clang-tsan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_RELEASE": "-O1 -g -fsanitize=thread -fno-omit-frame-pointer -fno-exceptions -fno-rtti",
+        "CMAKE_C_FLAGS_RELEASE": "-O1 -g -fsanitize=thread -fno-omit-frame-pointer",
+        "URING_QUAL_PROFILE": "tsan"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "qual-clang-release",
+      "configurePreset": "qual-clang-release",
+      "jobs": 4
+    },
+    {
+      "name": "qual-clang-asan-fuzz",
+      "configurePreset": "qual-clang-asan-fuzz",
+      "jobs": 4
+    },
+    {
+      "name": "qual-clang-tsan",
+      "configurePreset": "qual-clang-tsan",
+      "jobs": 4
+    }
+  ]
+}
