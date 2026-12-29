@@ -19,6 +19,35 @@
 
 namespace uring::ring {
 
+namespace detail {
+[[nodiscard]] constexpr std::uint64_t SignalBit(unsigned sig) noexcept { return std::uint64_t{1} << (sig - 1U); }
+
+class ScopedAsyncSignalMask final {
+  std::uint64_t old_mask_{};
+  bool active_{false};
+
+  // Keep synchronous fault/trap signals, uncatchable signals, and SIGSYS (SECCOMP_RET_TRAP) unmasked.
+  static constexpr std::uint64_t kAsyncMask = ~(SignalBit(4U) | SignalBit(5U) | SignalBit(7U) | SignalBit(8U) | SignalBit(9U) |
+                                                SignalBit(11U) | SignalBit(19U) | SignalBit(31U));
+
+ public:
+  explicit ScopedAsyncSignalMask(bool enable) noexcept {
+    if (!enable) return;
+    const std::uint64_t block_mask = kAsyncMask;
+    active_ = sys::Syscall6(sys::kSysRtSigprocmask, sys::kSigBlock, sys::Address(&block_mask), sys::Address(&old_mask_),
+                            sizeof(old_mask_)) == 0;
+  }
+  ScopedAsyncSignalMask(const ScopedAsyncSignalMask&) = delete;
+  ScopedAsyncSignalMask& operator=(const ScopedAsyncSignalMask&) = delete;
+  ~ScopedAsyncSignalMask() noexcept {
+    if (active_) {
+      static_cast<void>(
+          sys::Syscall6(sys::kSysRtSigprocmask, sys::kSigSetMask, sys::Address(&old_mask_), 0, sizeof(old_mask_)));
+    }
+  }
+};
+}  // namespace detail
+
 struct NoMmapRingStorage {
   sys::MmapRegion rings{};
   sys::MmapRegion sqes{};
@@ -77,7 +106,13 @@ class KernelRing final {
       return std::unexpected(UringErrorCode::kInvalid);
     }
 
-    auto setup = ToResult(sys::SysIoUringSetup(entries, &params));
+    // Mask async signals across SQPOLL|NO_MMAP setup: async signal delivery during
+    // io_uring_setup can cause a delayed kernel overwrite of cq.tail to zero.
+    auto setup = [&]() noexcept {
+      constexpr std::uint32_t kSqPollNoMmap = abi::kSetupSqPoll | abi::kSetupNoMmap;
+      const detail::ScopedAsyncSignalMask signal_guard((params.flags & kSqPollNoMmap) == kSqPollNoMmap);
+      return ToResult(sys::SysIoUringSetup(entries, &params));
+    }();
     if (!setup) return std::unexpected(setup.error());
 
     KernelRing ring;

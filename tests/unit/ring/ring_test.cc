@@ -1,6 +1,13 @@
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
+
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <string_view>
+#include <thread>
 #include <uring/ring/completion_queue.hpp>
 #include <uring/ring/ring.hpp>
 #include <uring/ring/ring_geometry.hpp>
@@ -366,6 +373,193 @@ static_assert(TestPartialSubmitAccounting());
   return retried && *retried == 1U && ring->Sq().Head() == 1U && ring->Cq().Available() == 1U;
 }
 
+std::atomic<std::uint64_t> g_sigusr1_hits{0};
+
+void HandleTestSigusr1(int) noexcept { g_sigusr1_hits.fetch_add(1U, std::memory_order_relaxed); }
+
+[[nodiscard]] bool ReadThreadSigmask(std::uint64_t& out) noexcept {
+  out = 0;
+  return uring::sys::Syscall6(uring::sys::kSysRtSigprocmask, uring::sys::kSigBlock, 0, uring::sys::Address(&out),
+                              sizeof(out)) == 0;
+}
+
+// NOLINTNEXTLINE(readability-identifier-naming)
+[[nodiscard]] bool sqpoll_nommap_setup_survives_sigusr1() noexcept {
+  // Set a distinctive caller mask (block SIGUSR2) and verify setup restores it bit-for-bit.
+  std::uint64_t orig_mask = 0;
+  if (!ReadThreadSigmask(orig_mask)) return false;
+  constexpr std::uint64_t kSigUsr2Bit = std::uint64_t{1} << (SIGUSR2 - 1);
+  if (uring::sys::Syscall6(uring::sys::kSysRtSigprocmask, uring::sys::kSigBlock, uring::sys::Address(&kSigUsr2Bit), 0,
+                           sizeof(kSigUsr2Bit)) != 0) {
+    return false;
+  }
+  std::uint64_t expected_mask = 0;
+  if (!ReadThreadSigmask(expected_mask)) return false;
+
+  struct MaskRestorer {
+    std::uint64_t mask;
+    ~MaskRestorer() noexcept {
+      static_cast<void>(uring::sys::Syscall6(uring::sys::kSysRtSigprocmask, uring::sys::kSigSetMask, uring::sys::Address(&mask),
+                                             0, sizeof(mask)));
+    }
+  } restore_mask{orig_mask};
+
+  // Verify ScopedAsyncSignalMask blocks async signals (e.g. SIGUSR1), leaves SIGSYS and
+  // synchronous fault signals unmasked, and restores the caller's exact mask on exit.
+  {
+    std::uint64_t disabled_mask = 0;
+    const uring::ring::detail::ScopedAsyncSignalMask noop_guard(false);
+    if (!ReadThreadSigmask(disabled_mask) || disabled_mask != expected_mask) return false;
+  }
+  {
+    std::uint64_t during_mask = 0;
+    const uring::ring::detail::ScopedAsyncSignalMask active_guard(true);
+    if (!ReadThreadSigmask(during_mask)) return false;
+    constexpr auto SigBit = [](int sig) constexpr noexcept { return std::uint64_t{1} << (sig - 1); };
+    if ((during_mask & SigBit(SIGUSR1)) == 0U) return false;
+    constexpr std::uint64_t kMustStayUnmasked =
+        SigBit(SIGILL) | SigBit(SIGTRAP) | SigBit(SIGBUS) | SigBit(SIGFPE) | SigBit(SIGSEGV) | SigBit(SIGSYS);
+    if ((during_mask & (kMustStayUnmasked & ~expected_mask)) != 0U) return false;
+  }
+  std::uint64_t restored_mask = 0;
+  if (!ReadThreadSigmask(restored_mask) || restored_mask != expected_mask) return false;
+
+  struct sigaction sa{};
+  struct sigaction prev_sa{};
+  sa.sa_handler = HandleTestSigusr1;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  if (::sigaction(SIGUSR1, &sa, &prev_sa) != 0) return false;
+  struct SigRestorer {
+    struct sigaction prev;
+    ~SigRestorer() noexcept { ::sigaction(SIGUSR1, &prev, nullptr); }
+  } restore_sig{prev_sa};
+
+  g_sigusr1_hits.store(0U, std::memory_order_relaxed);
+  const pthread_t target_thread = ::pthread_self();
+  std::atomic<bool> stop_pacer{false};
+  std::thread pacer([&]() noexcept {
+    timespec next{};
+    ::clock_gettime(CLOCK_MONOTONIC, &next);
+    while (!stop_pacer.load(std::memory_order_relaxed)) {
+      ::pthread_kill(target_thread, SIGUSR1);
+      next.tv_nsec += 500'000L;  // 2000 Hz async SIGUSR1
+      if (next.tv_nsec >= 1'000'000'000L) {
+        next.tv_sec += 1;
+        next.tv_nsec -= 1'000'000'000L;
+      }
+      ::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+    }
+  });
+
+  bool ok = true;
+  constexpr std::uint32_t kEntries = 4U;
+  constexpr int kRounds = 25;
+  for (int round = 0; round < kRounds && ok; ++round) {
+    uring::abi::IoUringParams params{};
+    params.flags = uring::abi::kSetupSqPoll | uring::abi::kSetupSingleIssuer | uring::abi::kSetupCqSize |
+                   uring::abi::kSetupNoMmap | uring::abi::kSetupRegisteredFdOnly;
+    params.cq_entries = kEntries;
+    params.sq_thread_idle = 10U;
+    auto storage = uring::ring::AllocateNoMmapRings(kEntries, params);
+    if (!storage) {
+      std::fprintf(stderr, "round %d: AllocateNoMmapRings failed (%u)\n", round, static_cast<unsigned>(storage.error()));
+      ok = false;
+      break;
+    }
+    auto ring = KernelRing::CreateWithParams(kEntries, params, false, std::move(*storage));
+    std::uint64_t after_mask = 0;
+    if (!ReadThreadSigmask(after_mask) || after_mask != expected_mask) {
+      std::fprintf(stderr, "round %d: sigmask mismatch (after=0x%llx expected=0x%llx)\n", round,
+                   static_cast<unsigned long long>(after_mask), static_cast<unsigned long long>(expected_mask));
+      ok = false;
+      break;
+    }
+    if (!ring || ring->Fd() >= 0 || !ring->HasRegisteredFd()) {
+      std::fprintf(stderr, "round %d: CreateWithParams failed (%u)\n", round, ring ? 0U : static_cast<unsigned>(ring.error()));
+      ok = false;
+      break;
+    }
+
+    std::uint32_t last_cq_tail = ring->Cq().Tail();
+    std::uint32_t seq = 1U;
+    const auto round_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    std::array<ReapedCqe, kEntries> cqes{};
+    std::array<UserDataToken, kEntries> submitted{};
+    while (std::chrono::steady_clock::now() < round_end && ok) {
+      const auto sq_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      while (ring->Sq().FreeSlots() < kEntries) {
+        if (ring->Sq().NeedsWakeup()) {
+          static_cast<void>(ring->EnterRegisteredOrRaw(0U, 0U, uring::abi::kEnterSqWakeup));
+        }
+        if (std::chrono::steady_clock::now() > sq_deadline) {
+          std::fprintf(stderr, "round %d: SQ stalled waiting for free slots (head=%u tail=%u)\n", round, ring->Sq().Head(),
+                       ring->Sq().Tail());
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      for (std::uint32_t i = 0; i < kEntries; ++i) {
+        auto sqe = ring->Sq().TryReserve64();
+        if (!sqe) {
+          std::fprintf(stderr, "round %d: TryReserve64 failed at i=%u (head=%u tail=%u)\n", round, i, ring->Sq().Head(),
+                       ring->Sq().Tail());
+          ok = false;
+          break;
+        }
+        const auto tok = MakeToken(i + 1U, 0U, 1U, seq++);
+        submitted[i] = tok;
+        (*sqe)->opcode = static_cast<std::uint8_t>(uring::abi::kOpNop);
+        (*sqe)->user_data = tok.raw();
+      }
+      if (!ok) break;
+      static_cast<void>(ring->Sq().FlushTail());
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (ring->Sq().NeedsWakeup()) {
+        static_cast<void>(ring->EnterRegisteredOrRaw(0U, 0U, uring::abi::kEnterSqWakeup));
+      }
+
+      std::uint32_t got = 0;
+      const auto wave_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      while (got < kEntries) {
+        const std::uint32_t cur_tail = ring->Cq().Tail();
+        if (static_cast<std::int32_t>(cur_tail - last_cq_tail) < 0) {
+          std::fprintf(stderr, "round %d: cq.tail regressed from %u to %u\n", round, last_cq_tail, cur_tail);
+          ok = false;
+          break;
+        }
+        last_cq_tail = cur_tail;
+        const auto n = ring->Cq().ReapBatch(std::span<ReapedCqe>(cqes.data(), kEntries - got));
+        for (std::size_t k = 0; k < n; ++k) {
+          if (cqes[k].completion.result != 0 || cqes[k].completion.token != submitted[got]) {
+            std::fprintf(stderr, "round %d: completion mismatch (res=%d)\n", round, cqes[k].completion.result);
+            ok = false;
+            break;
+          }
+          ++got;
+        }
+        if (!ok) break;
+        if (got < kEntries) {
+          if (ring->Sq().NeedsWakeup() || ring->Sq().HasCqOverflow()) {
+            static_cast<void>(ring->EnterRegisteredOrRaw(0U, 0U, uring::abi::kEnterSqWakeup | uring::abi::kEnterGetevents));
+          }
+          if (std::chrono::steady_clock::now() > wave_deadline) {
+            std::fprintf(stderr, "round %d: stalled waiting for completions (got=%u, cq.tail=%u, last=%u)\n", round, got,
+                         ring->Cq().Tail(), last_cq_tail);
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  stop_pacer.store(true, std::memory_order_relaxed);
+  pacer.join();
+  return ok && g_sigusr1_hits.load(std::memory_order_relaxed) > 0U;
+}
+
 }  // namespace
 
 [[nodiscard]] bool TestNoMmapCqRounding() noexcept {
@@ -389,11 +583,13 @@ int main(int argc, char** argv) {
     if (name == "mixed_sqe_at_mask_inserts_pad") return mixed_sqe_at_mask_inserts_pad() ? 0 : 1;
     if (name == "pad_never_splits_link_chain") return pad_never_splits_link_chain() ? 0 : 1;
     if (name == "cq_head_released_before_callback") return cq_head_released_before_callback() ? 0 : 1;
+    if (name == "sqpoll_nommap_setup_survives_sigusr1") return sqpoll_nommap_setup_survives_sigusr1() ? 0 : 1;
     return 2;
   }
   return mixed_sqe_at_mask_inserts_pad() && pad_never_splits_link_chain() && cq_head_released_before_callback() &&
                  TestPartialSubmitAccounting() && TestKernelSubmitRetry() && TestScriptedResize() && TestKernelResizeGuard() &&
-                 TestModularWrapRollback() && TestAsymmetricSqCqGeometries() && TestRealKernelRings()
+                 TestModularWrapRollback() && TestAsymmetricSqCqGeometries() && TestRealKernelRings() &&
+                 sqpoll_nommap_setup_survives_sigusr1()
              ? 0
              : 1;
 }
