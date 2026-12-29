@@ -1,5 +1,7 @@
+#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +20,7 @@
 #include <uring_qual/monotonic_clock.hpp>
 #include <uring_qual/proc_snapshot.hpp>
 #include <uring_qual/sanitizer.hpp>
+#include <uring_qual/syscall_window.hpp>
 #include <vector>
 
 namespace {
@@ -201,9 +204,67 @@ bool PinningMovesTheThread() {
   ok &= Expect(::sched_setaffinity(0, sizeof(allowed), &allowed) == 0 && tried > 0, "restored affinity");
   return ok;
 }
+bool WindowRequiresTheInterposer() {
+  const auto window = SyscallWindow::Open();
+  return Expect(!window && window.error() == SyscallWindowError::kNotPreloaded, "an error without the interposer");
+}
+
+#ifdef URING_QUAL_INTERPOSER
+constexpr std::string_view kCountedRun = "counted-run";
+constexpr int kWindowRefused = 3;
+
+// The interposer acts from process start, so the counted calls need a program of their own.
+int CountedRun() noexcept {
+  const auto enter = [](int times) noexcept {
+    while (times-- > 0) ::syscall(SYS_io_uring_enter, -1, 0, 0, 0, nullptr, 0);
+  };
+  enter(3);
+  {
+    const auto window = SyscallWindow::Open();
+    if (!window) return window.error() == SyscallWindowError::kNoCountFile ? kWindowRefused : 1;
+    enter(5);
+  }
+  enter(2);
+  return 0;
+}
+
+int RunCounted(const std::string& program, const std::string& preload, const std::string& count_file) {
+  std::string mode(kCountedRun), path = program, library = "LD_PRELOAD=" + preload;
+  std::string counts = "QUAL_SYSCALL_COUNT_FILE=" + count_file;
+  char* const arguments[] = {path.data(), mode.data(), nullptr};
+  char* const environment[] = {library.data(), counts.data(), nullptr};
+  pid_t child = -1;
+  int status = -1;
+  if (::posix_spawn(&child, path.c_str(), nullptr, nullptr, arguments, environment) != 0) return -1;
+  if (::waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+  return WEXITSTATUS(status);
+}
+
+bool WindowCountsOnlySteadyCalls() {
+  std::array<char, 4096> buffer;
+  const auto size = ::readlink("/proc/self/exe", buffer.data(), buffer.size());
+  if (!Expect(size > 0 && static_cast<std::size_t>(size) < buffer.size(), "program path")) return false;
+  const std::string program(buffer.data(), static_cast<std::size_t>(size));
+  const auto preload = program.substr(0, program.rfind('/') + 1) + URING_QUAL_INTERPOSER;
+  bool ok = Expect(RunCounted(program, preload, "") == kWindowRefused, "an error without a count file");
+
+  const auto file = uring::sys::UniqueFd::Adopt(::memfd_create("syscall-counts", MFD_CLOEXEC));
+  if (!Expect(file.has_value(), "count file")) return false;
+  const auto path = "/proc/" + std::to_string(::getpid()) + "/fd/" + std::to_string(file->get());
+  ok &= Expect(RunCounted(program, preload, path) == 0, "a counted run");
+  const auto length = ::pread(file->get(), buffer.data(), buffer.size(), 0);
+  const std::string_view counts(buffer.data(), length > 0 ? static_cast<std::size_t>(length) : 0);
+  ok &= Expect(counts.contains(R"("io_uring_enter": 5,)"), "exactly the five calls inside the window");
+  ok &= Expect(counts.contains(R"("io_uring_setup": 0,)"), "no other io_uring call");
+  return ok;
+}
+#endif
 }  // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifdef URING_QUAL_INTERPOSER
+  if (argc == 2 && argv[1] == kCountedRun) return CountedRun();
+#endif
   constexpr struct {
     const char* name;
     bool (*run)();
@@ -217,6 +278,10 @@ int main() {
       {"snapshot_sees_locked_pages", SnapshotSeesLockedPages},
       {"window_counts_every_allocator", WindowCountsEveryAllocator},
       {"pinning_moves_the_thread", PinningMovesTheThread},
+      {"window_requires_the_interposer", WindowRequiresTheInterposer},
+#ifdef URING_QUAL_INTERPOSER
+      {"window_counts_only_steady_calls", WindowCountsOnlySteadyCalls},
+#endif
   };
   int failed = 0;
   for (const auto& test : kTests) {

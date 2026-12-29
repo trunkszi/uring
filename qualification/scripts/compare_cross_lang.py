@@ -30,8 +30,9 @@ def _shared(ledgers, key):
 def compare(ledgers):
     """Returns the report and the problems that keep either ledger from being complete."""
     mode, host = _shared(ledgers, "mode"), _shared(ledgers, "host")
-    suites = [suite for suite in load_matrix()
-              if any(record["suite"] == suite for records in ledgers.values() for record in records)]
+    # The report exists for the latency suite, so its absence is a problem even if both ledgers lack it.
+    suites = [suite for suite in load_matrix() if suite == "paced" or
+              any(record["suite"] == suite for records in ledgers.values() for record in records)]
     problems = [f"{side}: {problem}" for side, own in SIDES.items()
                 for problem in reconcile(ledgers[side], suites, mode, strict=True, own=own)]
     found = {(side, record["case_id"], record["engine"]): record

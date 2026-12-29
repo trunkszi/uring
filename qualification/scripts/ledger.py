@@ -240,10 +240,13 @@ class RunContext:
         """Builds named targets in one preset and returns its bin directory. Release files must be clean."""
         preset = f"qual-clang-{profile}"
         tree = QUAL / "build" / preset
-        steps = {"configure": ["cmake", "-S", QUAL, "--preset", preset],
-                 "build": ["cmake", "--build", tree, "-j", "4", "--target", *targets]}
+        # Suites share this context and may build the same target, so each call gets its own logs.
+        number = 1 + sum(name.startswith(f"configure-{profile}-") for name in self._logs)
+        # Presets carry the environment that a reconfiguration during the build needs.
+        steps = {"configure": ["cmake", "--preset", preset],
+                 "build": ["cmake", "--build", "--preset", preset, "--target", *targets]}
         for step, argv in steps.items():
-            done = self.run(f"{step}-{profile}-{targets[0]}", argv, timeout_s=1800)
+            done = self.run(f"{step}-{profile}-{number}", argv, timeout_s=1800, cwd=QUAL)
             if done.returncode != 0:
                 raise RuntimeError(f"{step} of {preset} failed, see {done.log_path}")
         if profile == "release":
