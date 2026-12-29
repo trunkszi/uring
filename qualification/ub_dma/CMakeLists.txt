@@ -1,1 +1,5 @@
-# Declare sanitizer programs here for the asan-fuzz and tsan profiles, and the DMA probe for release.
+if(URING_QUAL_PROFILE STREQUAL "release")
+  uring_add_qual_executable(poisoned_dma_probe SOURCES poisoned_dma_probe.cpp)
+else()
+  uring_add_qual_executable(san_uring_ub_suite SOURCES san_uring_ub_suite.cpp)
+endif()
