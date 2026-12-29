@@ -56,6 +56,21 @@ class FixedFileTable final {
     }
   }
 
+  template <class Ring>
+  [[nodiscard]] Result<void> FinishRegistration(Ring& ring, std::uint32_t entries) noexcept {
+    // Linux initially allocates from the entire table, including slots owned by AllocateSlot().
+    const abi::IoUringFileIndexRange disabled{};
+    auto result = ring.Register(abi::kRegisterFileAllocRange, &disabled, 0U);
+    if (!result) {
+      auto rollback = ring.Register(abi::kUnregisterFiles, nullptr, 0U);
+      return std::unexpected(rollback ? result.error() : rollback.error());
+    }
+    ReleaseKernelRange();
+    registered_entries_ = entries;
+    alloc_range_ = {};
+    return {};
+  }
+
   [[nodiscard]] constexpr bool ValidUpdate(std::uint32_t offset, std::size_t count) const noexcept {
     return count != 0 && count <= capacity_ && offset >= base_offset_ && offset - base_offset_ <= capacity_ - count;
   }
@@ -133,7 +148,8 @@ class FixedFileTable final {
       return std::unexpected(UringErrorCode::kInvalid);
     auto res = ring.Register(abi::kRegisterFiles, fds.data(), static_cast<std::uint32_t>(fds.size()));
     if (!res) return std::unexpected(res.error());
-    registered_entries_ = static_cast<std::uint32_t>(fds.size());
+    auto finished = FinishRegistration(ring, static_cast<std::uint32_t>(fds.size()));
+    if (!finished) return finished;
     OccupyPopulated(fds);
     return {};
   }
@@ -154,7 +170,8 @@ class FixedFileTable final {
     };
     auto res = ring.Register(abi::kRegisterFiles2, &reg, sizeof(reg));
     if (!res) return std::unexpected(res.error());
-    registered_entries_ = static_cast<std::uint32_t>(fds.size());
+    auto finished = FinishRegistration(ring, static_cast<std::uint32_t>(fds.size()));
+    if (!finished) return finished;
     OccupyPopulated(fds);
     return {};
   }
@@ -171,8 +188,7 @@ class FixedFileTable final {
     };
     auto res = ring.Register(abi::kRegisterFiles2, &reg, sizeof(reg));
     if (!res) return std::unexpected(res.error());
-    registered_entries_ = nr;
-    return {};
+    return FinishRegistration(ring, nr);
   }
 
   template <class Ring>
@@ -224,7 +240,8 @@ class FixedFileTable final {
   [[nodiscard]] Result<void> ConfigureKernelAllocRange(Ring& ring, IndexRange kernel_range) noexcept {
     const auto end = static_cast<std::uint64_t>(kernel_range.offset) + kernel_range.count;
     const auto local_end = static_cast<std::uint64_t>(base_offset_) + capacity_;
-    if (registered_entries_ == 0 || kernel_range.offset < base_offset_ || end > local_end || end > registered_entries_)
+    if (registered_entries_ == 0 || kernel_range.count == 0 || kernel_range.offset < base_offset_ || end > local_end ||
+        end > registered_entries_)
       return std::unexpected(UringErrorCode::kInvalid);
     auto reserved = [&](std::uint32_t slot) noexcept {
       return slot >= alloc_range_.offset &&

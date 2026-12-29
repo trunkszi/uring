@@ -87,6 +87,57 @@ int LeaseLifetime() {
   REQUIRE(!ring->AcquireLease(1, abi::kCqeBuffer) && ring->BufferSpan(0, 1).empty());
   return 0;
 }
+int BundleHistoryWrap() {
+  std::array<abi::IoUringBuf, 4> descriptors{};
+  std::array<std::byte, 256> backing{};
+  auto ring = ProvidedBufferRing::CreateInMemory(descriptors, backing, 64, 1);
+  REQUIRE(ring);
+  constexpr auto recycled = abi::kCqeBuffer | (3U << abi::kCqeBufferShift);
+  auto reject = [&](std::int32_t bytes, std::uint32_t flags) {
+    const auto tail = ring->SharedTail();
+    auto result = ring->AcquireBundleLease(bytes, flags);
+    return !result && result.error() == UringErrorCode::kInvalid && ring->SharedTail() == tail && ring->ActiveSliceCount() == 0;
+  };
+  REQUIRE(reject(128, recycled));
+  for (unsigned i = 0; i < ring->RingEntries(); ++i) REQUIRE(ring->AcquireLease(1, recycled));
+  REQUIRE(ring->SharedTail() == 2U * ring->RingEntries() && ring->SlotBidAt(0, 0) == 0);
+  REQUIRE(reject(64, abi::kCqeBuffer));
+  // After the 16-bit tail wraps, age alone makes the stale slot look recent.
+  for (unsigned i = ring->SharedTail(); i < 65538U; ++i) REQUIRE(ring->AcquireLease(1, recycled));
+  REQUIRE(ring->SharedTail() == 2 && ring->SlotBidAt(0, 0) == 3);
+  REQUIRE(reject(64, abi::kCqeBuffer));
+  REQUIRE(ring->AcquireBundleLease(64, recycled));
+  REQUIRE(ring->SharedTail() == 3 && ring->ActiveSliceCount() == 0);
+  return 0;
+}
+int RegistrationRollback() {
+  struct RejectRange {
+    std::array<std::uint32_t, 3> calls{};
+    unsigned count{};
+    Result<std::int64_t> Register(std::uint32_t opcode, const void* arg, std::uint32_t nr) noexcept {
+      if (count >= calls.size()) return std::unexpected(UringErrorCode::kInvalid);
+      calls[count++] = opcode;
+      if (opcode == abi::kRegisterFileAllocRange) {
+        const auto* range = static_cast<const abi::IoUringFileIndexRange*>(arg);
+        if (range && !range->off && !range->len && !range->resv && !nr) return std::unexpected(UringErrorCode::kNotSupported);
+      }
+      return 0;
+    }
+  };
+  const std::array<std::int32_t, 2> fds{7, -1};
+  for (unsigned i = 0; i < 3; ++i) {
+    RejectRange ring;
+    FixedFileTable<> files{{0, 2}};
+    auto result = i == 0   ? files.RegisterFiles(ring, fds)
+                  : i == 1 ? files.RegisterFiles2(ring, fds)
+                           : files.RegisterSparseFiles(ring, 2);
+    REQUIRE(!result && result.error() == UringErrorCode::kNotSupported);
+    REQUIRE(ring.count == 3 && ring.calls[0] == (i == 0 ? abi::kRegisterFiles : abi::kRegisterFiles2));
+    REQUIRE(ring.calls[1] == abi::kRegisterFileAllocRange && ring.calls[2] == abi::kUnregisterFiles);
+    REQUIRE(files.FreeCount() == 2 && !files.ConfigureKernelAllocRange(ring, {0, 1}));
+  }
+  return 0;
+}
 int FixedRanges() {
   REQUIRE(!FixedBufferTable<>::Create({65535, 2}));
   REQUIRE(!FixedFileTable<>::Create({0xffffffffU, 2}));
@@ -101,7 +152,8 @@ int FixedRanges() {
   auto occupied = files.AllocateSlot();
   REQUIRE(occupied && !files.ConfigureKernelAllocRange(ring, {0, 2}));
   REQUIRE(files.RegisterSparseFiles(ring, 4));
-  REQUIRE(ring.LastRegisterOpcode() == abi::kRegisterFiles2);
+  REQUIRE(ring.LastRegisterOpcode() == abi::kRegisterFileAllocRange);
+  REQUIRE(!files.ConfigureKernelAllocRange(ring, {0, 0}));
   const std::array<int, 2> update{1, 2};
   REQUIRE(!files.UpdateFiles(ring, 3, update));
   REQUIRE(!files.UpdateFiles2(ring, UINT32_MAX, update));
@@ -203,7 +255,6 @@ int KernelPartition() {
     if (ring->Cq().ReapBatch(completion) != 1) return -997;
     return completion[0].result;
   };
-  REQUIRE(files.ConfigureKernelAllocRange(*ring, {0, 0}));
   REQUIRE(submit(ops::PrepareOpenatDirect(AT_FDCWD, "/dev/null", O_RDONLY, 0, abi::kFileIndexAlloc)) < 0);
   REQUIRE(!files.ConfigureKernelAllocRange(*ring, {3, 2}));
   REQUIRE(files.ConfigureKernelAllocRange(*ring, {2, 2}));
@@ -217,7 +268,9 @@ int KernelPartition() {
 }
 int main() {
   if (auto result = ZcrxStride()) return result;
+  if (auto result = BundleHistoryWrap()) return result;
   if (auto result = LeaseLifetime()) return result;
+  if (auto result = RegistrationRollback()) return result;
   if (auto result = FixedRanges()) return result;
   if (auto result = RegistryResize()) return result;
   if (auto result = ErrorNames()) return result;
