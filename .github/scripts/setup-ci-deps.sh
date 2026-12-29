@@ -5,7 +5,7 @@ set -euo pipefail
 
 vcpkg_root="${VCPKG_ROOT:-$HOME/.vcpkg}"
 vcpkg_baseline="aa40adda5352e87655b8583cfb2451d5e9e276fd"
-default_overlay_ref="b8cfd4b96924dab2cfd8844246d87daa967da383"
+default_overlay_ref="e71161bbb89bfe466f38f5deaa9a741bd93e114c"
 
 cache_root="${TRUNKSZI_CI_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/trunkszi-ci}"
 mirror_dir="${TRUNKSZI_VCPKG_OVERLAY_DIR:-$HOME/.local/trunkszi/vcpkg}"

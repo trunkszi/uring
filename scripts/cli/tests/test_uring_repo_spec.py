@@ -90,6 +90,7 @@ class TestProbeAudit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             obj = Path(temporary) / "probe.o"
             obj.write_bytes(b"\x7fELF")
+            ir = "define i64 @abi_cqe_echo(i64 %0) {\n  ret i64 %0\n}\n"
 
             def output(command):
                 tool = Path(command[0]).name
@@ -109,6 +110,8 @@ class TestProbeAudit(unittest.TestCase):
                     probe_audit, "_resolve_llvm_tool", side_effect=lambda name: name
                 ),
                 mock.patch.object(probe_audit, "capture", side_effect=output),
+                mock.patch.object(probe_audit, "_load_compile_commands"),
+                mock.patch.object(probe_audit, "emit_llvm_ir", return_value=ir),
                 self.assertRaisesRegex(RuntimeError, "Missing contracted ABI probes"),
             ):
                 probe_audit.audit_probe_objects(
@@ -123,7 +126,7 @@ class TestProbeAudit(unittest.TestCase):
 
         from cli import probe_audit
 
-        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 1000.0\n"
+        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 1000.0\nNo resource or data dependency bottlenecks discovered.\n"
         with (
             mock.patch.object(
                 probe_audit, "_resolve_llvm_tool", return_value="llvm-mca"
@@ -156,8 +159,17 @@ class TestProbeAudit(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "Stack"):
                 probe_audit.audit_abi({"abi_cqe_echo": instructions}, out, "probe.o")
+        for jump in ("jmp external", "jmp rax", "jne external", "jmp 0x8 <other+0x8>"):
+            with self.assertRaisesRegex(RuntimeError, "Tail jump"):
+                probe_audit.audit_abi({"abi_cqe_echo": [jump]}, out, "probe.o")
+        probe_audit.audit_abi(
+            {"abi_cqe_echo": ["jmp 0x8 <abi_cqe_echo+0x8>", "ret"]}, out, "probe.o"
+        )
         for name, instructions, diagnostic in (
             ("arbitrary_probe", ["idiv rcx"], "division"),
+            ("arbitrary_probe", ["call __udivti3"], "division"),
+            ("proactor_sqe_encode_probe", ["je 0x8", "ret"], "branch-free"),
+            ("t2_fsm_next", ["movabs rax, 0x100000000"], "64-bit immediate"),
             ("abi_cqe_echo", ["call rax"], "Indirect"),
             ("proactor_static_dispatch_probe", ["call qword ptr [rax]"], "Indirect"),
         ):
@@ -187,7 +199,7 @@ class TestProbeAudit(unittest.TestCase):
         functions = {
             "abi_cqe_echo": ["mov rax, rdi", "jne 0x20 <abi_cqe_echo+0x20>", "ret"]
         }
-        metrics = "Instructions: 300\nTotal Cycles: 105\nTotal uOps: 300\nBlock RThroughput: 1.0\n"
+        metrics = "Instructions: 300\nTotal Cycles: 105\nTotal uOps: 300\nBlock RThroughput: 1.0\nNo resource or data dependency bottlenecks discovered.\n"
         out = SimpleNamespace(table=mock.Mock())
         with (
             mock.patch.object(
@@ -204,9 +216,14 @@ class TestProbeAudit(unittest.TestCase):
                 [call.args[0][-1] for call in run.call_args_list],
                 [f"--mcpu={cpu}" for cpu in ("znver4", "znver5", "sapphirerapids")],
             )
+            for call in run.call_args_list:
+                self.assertIn("--bottleneck-analysis", call.args[0])
             self.assertIn(".intel_syntax noprefix", run.call_args.kwargs["input"])
             self.assertIn("jne .Lmca_target", run.call_args.kwargs["input"])
             self.assertTrue(run.call_args.kwargs["check"])
+            run.return_value.stdout = metrics.partition("No resource")[0]
+            with self.assertRaisesRegex(RuntimeError, "bottleneck analysis"):
+                probe_audit.audit_mca(functions, out, "probe.o")
             run.return_value.stdout = metrics.replace("1.0", "0.0")
             with self.assertRaisesRegex(RuntimeError, "throughput"):
                 probe_audit.audit_mca(functions, out, "probe.o")
@@ -220,7 +237,7 @@ class TestProbeAudit(unittest.TestCase):
 
         from cli import probe_audit
 
-        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 1.0\n"
+        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 1.0\nNo resource or data dependency bottlenecks discovered.\n"
 
         def result(command, **kwargs):
             return SimpleNamespace(
@@ -267,12 +284,12 @@ class TestProbeAudit(unittest.TestCase):
                 with mock.patch.object(probe_audit, "_mca_metrics") as metrics:
                     metrics.return_value = (
                         ["100", "100", "100", str(budget)],
-                        "znver4",
+                        "none",
                     )
                     probe_audit.audit_mca({symbol: ["ret"]}, out, "probe.o")
                     metrics.return_value = (
                         ["100", "100", "100", str(budget + 0.1)],
-                        "znver4",
+                        "none",
                     )
                     with self.assertRaisesRegex(RuntimeError, "MCA budget exceeded"):
                         probe_audit.audit_mca({symbol: ["ret"]}, out, "probe.o")
@@ -283,7 +300,7 @@ class TestProbeAudit(unittest.TestCase):
 
         from cli import probe_audit
 
-        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 25.5\n"
+        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 25.5\nNo resource or data dependency bottlenecks discovered.\n"
         with (
             mock.patch.object(
                 probe_audit, "_resolve_llvm_tool", return_value="llvm-mca"
@@ -299,30 +316,33 @@ class TestProbeAudit(unittest.TestCase):
                 probe_audit.audit_mca({"t2_advance": ["ret"]}, out, "probe.o")
             probe_audit.audit_mca({"t2_advance": ["ret"]}, out, "probe.o", gcc=True)
 
-    def test_verify_mca_stub_cpu_fallback(self):
+    def test_verify_mca_rejects_unknown_cpu(self):
         from types import SimpleNamespace
         from unittest import mock
 
         from cli import probe_audit
 
-        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 1.0\n"
-
-        def result(command, **kwargs):
-            if command[-1] != "--mcpu=native":
-                raise subprocess.CalledProcessError(
-                    1, command, stderr="unknown mcpu target in synthetic stub"
-                )
-            return SimpleNamespace(stdout=metrics, stderr="")
-
-        with (
-            mock.patch.object(
-                probe_audit, "_resolve_llvm_tool", return_value="llvm-mca"
-            ),
-            mock.patch.object(probe_audit.subprocess, "run", side_effect=result),
+        metrics = "Instructions: 100\nTotal Cycles: 100\nTotal uOps: 100\nBlock RThroughput: 1.0\nNo resource or data dependency bottlenecks discovered.\n"
+        warning = "'znver4' is not a recognized processor for this target (ignoring processor)"
+        # llvm-mca releases disagree on whether an ignored CPU is a warning or a failure.
+        for outcome in (
+            {"return_value": SimpleNamespace(stdout=metrics, stderr=warning)},
+            {"side_effect": subprocess.CalledProcessError(1, "mca", stderr=warning)},
         ):
-            probe_audit.audit_mca(
-                {"abi_cqe_echo": ["ret"]}, SimpleNamespace(table=mock.Mock()), "probe.o"
-            )
+            with (
+                mock.patch.object(
+                    probe_audit, "_resolve_llvm_tool", return_value="llvm-mca"
+                ),
+                mock.patch.object(probe_audit.subprocess, "run", **outcome) as run,
+                self.assertRaisesRegex(RuntimeError, "required CPU znver4"),
+            ):
+                probe_audit.audit_mca(
+                    {"abi_cqe_echo": ["ret"]},
+                    SimpleNamespace(table=mock.Mock()),
+                    "probe.o",
+                )
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn("--mcpu=native", run.call_args.args[0])
 
     def test_verify_disassembly_extraction(self):
         from cli import probe_audit
@@ -373,11 +393,10 @@ def test_repository_policy():
     "compiler", ("clang-glibc", "gcc-glibc", "clang-musl", "gcc-musl")
 )
 def test_preset_chainloads_toolchain(compiler):
-    for mode, options in (
-        ("release", {}),
-        ("debug", {"debug": True}),
-        ("asan-ubsan", {"dev": True}),
-    ):
+    modes = [("release", {}), ("debug", {"debug": True})]
+    if compiler.endswith("-glibc"):
+        modes.append(("asan-ubsan", {"dev": True}))
+    for mode, options in modes:
         name = preset.resolve_preset(compiler=compiler, spec=REPO_SPEC, **options)
         assert name == f"{compiler}-{mode}"
         assert preset.get_preset_cache_variable(name, "CMAKE_CXX_COMPILER") is None
@@ -389,6 +408,13 @@ def test_preset_chainloads_toolchain(compiler):
         preset.get_preset_cache_variable("gcc-glibc-asan-ubsan", "VCPKG_TARGET_TRIPLET")
         == "x64-linux-gcc-glibc-asan"
     )
+
+
+@pytest.mark.parametrize("compiler", ("clang-musl", "gcc-musl"))
+def test_musl_has_no_sanitizer_preset(compiler):
+    # The musl toolchains ship no sanitizer runtime, so the preset could never link.
+    with pytest.raises(ValueError, match="Unknown preset"):
+        preset.resolve_preset(compiler=compiler, spec=REPO_SPEC, dev=True)
 
 
 def test_toolchain_and_home_overrides(monkeypatch, tmp_path):
