@@ -33,10 +33,16 @@ def _sample_abi() -> dict:
     return {"constants": constants, "structs": structs}
 
 
+def _mock_fuzz_env(monkeypatch, tmp_path: Path, handler):
+    monkeypatch.setattr(prepare_host, "probe_uapi", lambda: {"available": True, "path": "/uapi", "detail": "7.3"})
+    monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
+    monkeypatch.setattr(ledger.RunContext, "run", handler)
+
+
 # --- Pillar 3: fault-injection evaluation tests ---
 
 
-def test_fault_point_zero_hits_is_fail():
+def test_fault_zero_hits_fails():
     done = ledger.Execution(
         "probe",
         "logs/fi.log",
@@ -48,7 +54,7 @@ def test_fault_point_zero_hits_is_fail():
     assert not ok and hits == 0 and reason and "hits == 0" in reason
 
 
-def test_fault_point_missing_or_corrupt_hit_file_is_fail():
+def test_fault_bad_hit_file_fails():
     done = ledger.Execution(
         "probe",
         "logs/fi.log",
@@ -63,13 +69,13 @@ def test_fault_point_missing_or_corrupt_hit_file_is_fail():
 
 
 @pytest.mark.parametrize(("returncode", "expected"), [(None, "timed out"), (125, "exited with 125"), (-11, "exited with -11")])
-def test_fault_point_timeout_or_nonzero_exit_is_fail(returncode, expected):
+def test_fault_crash_or_timeout_fails(returncode, expected):
     done = ledger.Execution("probe", "logs/fi.log", 5.0, returncode, "")
     ok, _, reason = run_stress.evaluate_fault_point("io_uring_enter", "EINTR", 1, done, "hits=1\n")
     assert not ok and reason and expected in reason
 
 
-def test_fault_point_leak_is_fail():
+def test_fault_leak_fails():
     done = ledger.Execution(
         "probe",
         "logs/fi.log",
@@ -81,7 +87,7 @@ def test_fault_point_leak_is_fail():
     assert not ok and hits == 1 and reason and "leak" in reason
 
 
-def test_fault_point_nonzero_hits_and_zero_leak_passes():
+def test_fault_clean_point_passes():
     done = ledger.Execution(
         "probe",
         "logs/fi.log",
@@ -96,7 +102,7 @@ def test_fault_point_nonzero_hits_and_zero_leak_passes():
 # --- Pillar 4: ABI oracle & fuzzer evaluation tests ---
 
 
-def test_abi_oracle_matches_required_keyset():
+def test_abi_required_keyset_matches():
     abi = _sample_abi()
     ok, metrics, reason = run_fuzz.compare_abi_oracles(abi, copy.deepcopy(abi))
     assert ok and reason is None
@@ -105,12 +111,12 @@ def test_abi_oracle_matches_required_keyset():
     assert metrics["mismatches"] == 0
 
 
-def test_abi_oracle_rejects_empty_intersection():
+def test_abi_empty_intersection_fails():
     ok, _, reason = run_fuzz.compare_abi_oracles({"constants": {}, "structs": {}}, {"constants": {}, "structs": {}})
     assert not ok and reason
 
 
-def test_abi_oracle_rejects_missing_required_struct_or_constant():
+def test_abi_missing_key_fails():
     kernel = _sample_abi()
     missing_struct = copy.deepcopy(kernel)
     del missing_struct["structs"]["io_uring_params"]
@@ -123,7 +129,7 @@ def test_abi_oracle_rejects_missing_required_struct_or_constant():
     assert not ok_c and reason_c and "IORING_OP_URING_CMD128" in reason_c
 
 
-def test_abi_oracle_catches_offset_corruption():
+def test_abi_corrupt_offset_fails():
     kernel = _sample_abi()
     corrupt = copy.deepcopy(kernel)
     corrupt["structs"]["io_uring_sqe"]["fields"]["user_data"] += 4
@@ -131,7 +137,7 @@ def test_abi_oracle_catches_offset_corruption():
     assert not ok and metrics["mismatches"] >= 1 and reason and "io_uring_sqe.user_data" in reason
 
 
-def test_fuzzer_run_evaluation_rejects_short_crash_timeout():
+def test_fuzzer_eval_failures():
     done_ok = ledger.Execution("fuzz", "logs/f.log", 12.0, 0, "Done 20000 runs in 1 second(s)\n")
     ok, runs, reason = run_fuzz.evaluate_fuzzer_run("fuzz_uapi_cqe", done_ok, 20000)
     assert ok and runs == 20000 and reason is None
@@ -152,20 +158,15 @@ def test_fuzzer_run_evaluation_rejects_short_crash_timeout():
 # --- End-to-end mocked suite orchestration tests ---
 
 
-def test_run_fuzz_suite_emits_valid_reconciling_records(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+def test_fuzz_suite_passes_quick(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
     abi = _sample_abi()
     corrupt = copy.deepcopy(abi)
     corrupt["structs"]["io_uring_sqe"]["fields"]["user_data"] += 4
 
-    monkeypatch.setattr(prepare_host, "probe_uapi", lambda: {"available": True, "path": "/uapi", "detail": "7.3"})
-    monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
-
     def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
         log_path = f"logs/{name}.log"
         (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
-        if name == "abi_oracle_c":
-            out = json.dumps(abi)
-        elif name == "uapi_oracle_cpp":
+        if name in ("abi_oracle_c", "uapi_oracle_cpp"):
             out = json.dumps(abi)
         elif name == "uapi_oracle_cpp_corrupt":
             out = json.dumps(corrupt)
@@ -174,7 +175,7 @@ def test_run_fuzz_suite_emits_valid_reconciling_records(monkeypatch, ctx: ledger
         (self.out_dir / log_path).write_text(out)
         return ledger.Execution(" ".join(map(str, argv)), log_path, 5.0, 0, out)
 
-    monkeypatch.setattr(ledger.RunContext, "run", fake_run)
+    _mock_fuzz_env(monkeypatch, tmp_path, fake_run)
     rows = run_fuzz.run_suite(ctx)
     for row in rows:
         ledger.validate_record(row)
@@ -187,7 +188,7 @@ def test_run_fuzz_suite_emits_valid_reconciling_records(monkeypatch, ctx: ledger
     }
 
 
-def test_run_fuzz_missing_uapi_reports_unavailable_without_fallback(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+def test_fuzz_missing_uapi_unavailable(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
     monkeypatch.setattr(prepare_host, "probe_uapi", lambda: {"available": False, "path": "", "detail": "missing 7.3"})
     monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
 
@@ -208,7 +209,123 @@ def test_run_fuzz_missing_uapi_reports_unavailable_without_fallback(monkeypatch,
     assert by_id["fuzz_stateful_targets"] == "PASS"
 
 
-def test_run_stress_suite_emits_valid_reconciling_records(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+def test_fuzz_abi_mismatch_fails(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+    kernel = _sample_abi()
+    drifted = copy.deepcopy(kernel)
+    drifted["structs"]["io_uring_params"]["size"] += 8
+    corrupt = copy.deepcopy(kernel)
+    corrupt["structs"]["io_uring_sqe"]["fields"]["user_data"] += 4
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        if name == "abi_oracle_c":
+            out = json.dumps(kernel)
+        elif name == "uapi_oracle_cpp":
+            out = json.dumps(drifted)
+        elif name == "uapi_oracle_cpp_corrupt":
+            out = json.dumps(corrupt)
+        else:
+            out = "Done 20000 runs in 1 second(s)\n"
+        (self.out_dir / log_path).write_text(out)
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 5.0, 0, out)
+
+    _mock_fuzz_env(monkeypatch, tmp_path, fake_run)
+    rows = run_fuzz.run_suite(ctx)
+    by_id = {row["case_id"]: row for row in rows}
+    assert by_id["fuzz_uapi_abi_oracle"]["status"] == "FAIL"
+    assert "io_uring_params" in by_id["fuzz_uapi_abi_oracle"]["metrics"]["reason"]
+
+
+def test_fuzz_uncaught_neg_fails(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+    abi = _sample_abi()
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        out = json.dumps(abi) if "oracle" in name else "Done 20000 runs in 1 second(s)\n"
+        (self.out_dir / log_path).write_text(out)
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 5.0, 0, out)
+
+    _mock_fuzz_env(monkeypatch, tmp_path, fake_run)
+    rows = run_fuzz.run_suite(ctx)
+    by_id = {row["case_id"]: row for row in rows}
+    assert by_id["fuzz_uapi_abi_oracle"]["status"] == "PASS"
+    assert by_id["neg_uapi_offset_corrupt"]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("failing_oracle", ["abi_oracle_c", "uapi_oracle_cpp"])
+def test_fuzz_oracle_nonzero_fails(monkeypatch, ctx: ledger.RunContext, tmp_path: Path, failing_oracle: str):
+    abi = _sample_abi()
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        out = json.dumps(abi) if "oracle" in name else "Done 20000 runs in 1 second(s)\n"
+        rc = 2 if name == failing_oracle else 0
+        (self.out_dir / log_path).write_text(out)
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 5.0, rc, out)
+
+    _mock_fuzz_env(monkeypatch, tmp_path, fake_run)
+    rows = run_fuzz.run_suite(ctx)
+    by_id = {row["case_id"]: row for row in rows}
+    assert by_id["fuzz_uapi_abi_oracle"]["status"] == "FAIL"
+    assert by_id["neg_uapi_offset_corrupt"]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("neg_rc", [1, None])
+def test_fuzz_neg_crash_timeout_fails(monkeypatch, ctx: ledger.RunContext, tmp_path: Path, neg_rc):
+    abi = _sample_abi()
+    corrupt = copy.deepcopy(abi)
+    corrupt["structs"]["io_uring_sqe"]["fields"]["user_data"] += 4
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        if name in ("abi_oracle_c", "uapi_oracle_cpp"):
+            out, rc = json.dumps(abi), 0
+        elif name == "uapi_oracle_cpp_corrupt":
+            out, rc = json.dumps(corrupt), neg_rc
+        else:
+            out, rc = "Done 20000 runs in 1 second(s)\n", 0
+        (self.out_dir / log_path).write_text(out)
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 5.0, rc, out)
+
+    _mock_fuzz_env(monkeypatch, tmp_path, fake_run)
+    rows = run_fuzz.run_suite(ctx)
+    by_id = {row["case_id"]: row for row in rows}
+    assert by_id["fuzz_uapi_abi_oracle"]["status"] == "PASS"
+    assert by_id["neg_uapi_offset_corrupt"]["status"] == "FAIL"
+
+
+def test_fuzz_single_target_crash_fails(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+    abi = _sample_abi()
+    corrupt = copy.deepcopy(abi)
+    corrupt["structs"]["io_uring_sqe"]["fields"]["user_data"] += 4
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        if name in ("abi_oracle_c", "uapi_oracle_cpp"):
+            out, rc = json.dumps(abi), 0
+        elif name == "uapi_oracle_cpp_corrupt":
+            out, rc = json.dumps(corrupt), 0
+        elif name == "fuzz_slab_stateful":
+            out, rc = "Done 512 runs in 0 second(s)\n", 77
+        else:
+            out, rc = "Done 20000 runs in 1 second(s)\n", 0
+        (self.out_dir / log_path).write_text(out)
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 5.0, rc, out)
+
+    _mock_fuzz_env(monkeypatch, tmp_path, fake_run)
+    rows = run_fuzz.run_suite(ctx)
+    by_id = {row["case_id"]: row for row in rows}
+    assert by_id["fuzz_stateful_targets"]["status"] == "FAIL"
+    assert by_id["fuzz_stateful_targets"]["metrics"]["targets_passed"] == 3
+    assert "fuzz_slab_stateful" in by_id["fuzz_stateful_targets"]["metrics"]["reason"]
+
+
+def test_stress_suite_passes_quick(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
     monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
 
     def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
@@ -221,7 +338,10 @@ def test_run_stress_suite_emits_valid_reconciling_records(monkeypatch, ctx: ledg
                 '"map_delta":0,"ring_map_delta":0,"leaked":false}\n'
             )
         elif name == "neg_drop_enobufs_rearm":
-            out = '{"case_id":"neg_drop_enobufs_rearm","engine":"uring","status":"NEG_CAUGHT","elapsed_ms":1001.0,"metrics":{"enobufs_seen":true,"stall_detected":true}}\n'
+            out = (
+                '{"case_id":"neg_drop_enobufs_rearm","engine":"uring","status":"NEG_CAUGHT",'
+                '"elapsed_ms":1001.0,"metrics":{"enobufs_seen":true,"stall_detected":true}}\n'
+            )
         else:
             out = f'{{"case_id":"{name}","engine":"uring","status":"PASS","elapsed_ms":50.0,"metrics":{{"total_ops":20000}}}}\n'
         (self.out_dir / log_path).write_text(out)
@@ -234,7 +354,7 @@ def test_run_stress_suite_emits_valid_reconciling_records(monkeypatch, ctx: ledg
     assert ledger.reconcile(rows, ["stress"], "quick", strict=True) == []
 
 
-def test_run_stress_crash_after_claim_becomes_fail(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+def test_stress_crash_after_pass_fails(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
     monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
 
     def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
@@ -252,3 +372,29 @@ def test_run_stress_crash_after_claim_becomes_fail(monkeypatch, ctx: ledger.RunC
     by_id = {row["case_id"]: row for row in rows}
     assert by_id["stress_mode_matrix"]["status"] == "FAIL"
     assert "-11" in by_id["stress_mode_matrix"]["metrics"]["reason"]
+
+
+def test_stress_single_fault_fail_accumulates(monkeypatch, ctx: ledger.RunContext, tmp_path: Path):
+    monkeypatch.setattr(ledger.RunContext, "build", lambda self, profile, *targets: tmp_path / profile)
+
+    def fake_run(self, name, argv, *, timeout_s, env=None, cwd=None):
+        log_path = f"logs/{name}.log"
+        (self.out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        if name.startswith("fi-"):
+            hits = "hits=0\n" if name == "fi-io_uring_register-ENOMEM-2" else "hits=1\n"
+            Path(env["QUAL_INJECT_HIT_FILE"]).write_text(hits)
+            out = '{"fault_probe":true,"fd_delta":0,"ring_fd_delta":0,"map_delta":0,"ring_map_delta":0,"leaked":false}\n'
+        elif name == "neg_drop_enobufs_rearm":
+            out = '{"case_id":"neg_drop_enobufs_rearm","engine":"uring","status":"NEG_CAUGHT","elapsed_ms":10.0,"metrics":{}}\n'
+        else:
+            out = f'{{"case_id":"{name}","engine":"uring","status":"PASS","elapsed_ms":10.0,"metrics":{{}}}}\n'
+        (self.out_dir / log_path).write_text(out)
+        return ledger.Execution(" ".join(map(str, argv)), log_path, 10.0, 0, out)
+
+    monkeypatch.setattr(ledger.RunContext, "run", fake_run)
+    rows = run_stress.run_suite(ctx)
+    by_id = {row["case_id"]: row for row in rows}
+    fi = by_id["stress_fault_inject_setup_register"]
+    assert fi["status"] == "FAIL"
+    assert fi["metrics"]["points_passed"] == fi["metrics"]["points_total"] - 1
+    assert "io_uring_register/ENOMEM@2" in fi["metrics"]["reason"]

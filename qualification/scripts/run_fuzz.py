@@ -6,7 +6,6 @@ import json
 import re
 import sys
 import time
-from pathlib import Path
 
 import prepare_host
 from ledger import QUAL, Execution, RunContext, load_matrix, suite_main

@@ -1,6 +1,6 @@
 // Pillar 3 stress probe: 4-mode tiny-ring matrix (EventDriven, SQPOLL, IOPOLL, SqPollIoPoll),
-// Cancel()+Drive(kWait) non-deadlock (U-B1), resource regression checks (U-B2, U-B4, U-B9(e)),
-// negative control neg_drop_enobufs_rearm, and --fault-probe for seccomp fault injection.
+// fixed-buffer direct I/O loop verification, Cancel()+Drive(kWait) non-deadlock (U-B1),
+// resource regression checks (U-B2, U-B4, U-B9(e)), neg_drop_enobufs_rearm, and --fault-probe.
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -121,12 +121,7 @@ struct Options {
   auto proactor =
       uring::Proactor::Builder().Entries(entries).Mode(uring::ProactorMode::SqPoll({.thread_idle_ms = 50U})).Build();
   if (!proactor) {
-    const auto err = proactor.error();
-    if (err == uring::UringErrorCode::kPermissionDenied || err == uring::UringErrorCode::kAccessDenied ||
-        err == uring::UringErrorCode::kNotSupported || err == uring::UringErrorCode::kInvalid) {
-      return true;  // Gracefully skipped when SQPOLL privilege/feature is unavailable.
-    }
-    stats.failure = "SqPoll proactor unexpected build error";
+    stats.failure = "SqPoll proactor build failed";
     return false;
   }
   stats.sqpoll_supported = true;
@@ -174,41 +169,208 @@ struct Options {
   return true;
 }
 
+// Shared fixed-buffer O_DIRECT write/read verification loop used by both EventDriven (always executed
+// on this host) and IOPOLL / SqPollIoPoll (when the backing device exposes io_poll=1).
+// Each iteration checks out a fresh BufferHandle because CompleteInFlight recycles the previous one.
+[[nodiscard]] bool RunDirectFixedIoLoop(uring::Proactor& proactor, const uring::io::DirectFile& direct,
+                                        uring::resources::FixedBufferPool& pool, std::uint64_t iters, bool busy_poll,
+                                        bool allow_not_supported, std::uint64_t& completed_out, bool& unsupported_out,
+                                        std::string& failure_out) {
+  std::uint64_t done = 0;
+  std::int32_t last_res = 0;
+  auto disp = uring::MakeFnDispatcher([&](const uring::Delivery& d) noexcept {
+    last_res = d.completion.result;
+    ++done;
+  });
+
+  std::uint8_t expected_fill = 0x5aU;
+  for (std::uint64_t i = 0; i < iters; ++i) {
+    auto buf = pool.Checkout();
+    if (!buf) {
+      failure_out = "DirectFixedIo Checkout failed";
+      return false;
+    }
+    const bool is_write = (i % 2U == 0U);
+    if (is_write) {
+      expected_fill = static_cast<std::uint8_t>(0x40U + ((i / 2U) & 0x3fU));
+      std::memset(buf->Data(), expected_fill, buf->Capacity());
+    } else {
+      std::memset(buf->Data(), 0, buf->Capacity());
+    }
+
+    uring::Result<uring::UserDataToken> tok = std::unexpected(uring::UringErrorCode::kInvalid);
+    if (is_write) {
+      auto op = direct.PrepareWriteFixed(pool, *buf, 4096U, 0U);
+      if (!op) {
+        static_cast<void>(pool.ReleaseCheckout(*buf));
+        failure_out = "DirectFixedIo PrepareWriteFixed failed";
+        return false;
+      }
+      tok = proactor.Arm(std::uint8_t{1}, *op);
+    } else {
+      auto op = direct.PrepareReadFixed(pool, *buf, 4096U, 0U);
+      if (!op) {
+        static_cast<void>(pool.ReleaseCheckout(*buf));
+        failure_out = "DirectFixedIo PrepareReadFixed failed";
+        return false;
+      }
+      tok = proactor.Arm(std::uint8_t{1}, *op);
+    }
+    if (!tok) {
+      static_cast<void>(pool.CancelInFlight(*buf));
+      static_cast<void>(pool.ReleaseCheckout(*buf));
+      failure_out = "DirectFixedIo Arm failed";
+      return false;
+    }
+
+    const std::uint64_t target = done + 1U;
+    const auto deadline = MonotonicNs() + 5'000'000'000ULL;
+    while (done < target) {
+      std::optional<uring::UringErrorCode> step_err;
+      if (busy_poll) {
+        if (auto r = proactor.Tick(disp); !r) step_err = r.error();
+      } else {
+        if (auto r = proactor.Drive(uring::DriveMode::kWait, disp); !r) step_err = r.error();
+      }
+      if (step_err && *step_err != uring::UringErrorCode::kInterrupted && *step_err != uring::UringErrorCode::kAgain) {
+        if (allow_not_supported && *step_err == uring::UringErrorCode::kNotSupported) {
+          static_cast<void>(pool.CompleteInFlight(*buf));
+          unsupported_out = true;
+          return true;
+        }
+        failure_out = "DirectFixedIo drive failed";
+        return false;
+      }
+      if (MonotonicNs() > deadline) {
+        failure_out = "DirectFixedIo timed out";
+        return false;
+      }
+    }
+
+    if (allow_not_supported && last_res == -EOPNOTSUPP) {
+      static_cast<void>(pool.CompleteInFlight(*buf));
+      unsupported_out = true;
+      return true;
+    }
+    if (last_res != 4096) {
+      static_cast<void>(pool.CompleteInFlight(*buf));
+      failure_out = "DirectFixedIo unexpected CQE result";
+      return false;
+    }
+    if (!is_write) {
+      const auto* bytes = static_cast<const std::uint8_t*>(buf->Data());
+      for (std::size_t b = 0; b < 4096U; ++b) {
+        if (bytes[b] != expected_fill) {
+          static_cast<void>(pool.CompleteInFlight(*buf));
+          failure_out = "DirectFixedIo readback verification mismatch";
+          return false;
+        }
+      }
+    }
+    if (!pool.CompleteInFlight(*buf)) {
+      failure_out = "DirectFixedIo CompleteInFlight failed";
+      return false;
+    }
+  }
+  completed_out = done;
+  return pool.Available() == pool.Capacity();
+}
+
+[[nodiscard]] bool RunDirectFixedIoCheck(const std::string& work_dir, MatrixStats& stats) {
+  const std::string path = work_dir + "/qual_direct_fixed_" + std::to_string(::getpid()) + ".dat";
+  const int raw_fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0600);
+  if (raw_fd < 0) {
+    ::unlink(path.c_str());
+    stats.failure = "DirectFixedIo O_DIRECT open failed";
+    return false;
+  }
+  auto owned_fd = uring::sys::UniqueFd::Adopt(raw_fd);
+  if (!owned_fd || ::ftruncate(owned_fd->get(), 8192) != 0) {
+    ::unlink(path.c_str());
+    stats.failure = "DirectFixedIo ftruncate failed";
+    return false;
+  }
+  auto direct = uring::io::DirectFile::FromOwnedFd(std::move(*owned_fd));
+  if (!direct) {
+    ::unlink(path.c_str());
+    stats.failure = "DirectFixedIo DirectFile::FromOwnedFd failed";
+    return false;
+  }
+  auto proactor = uring::Proactor::Builder().Entries(8U).Mode(uring::ProactorMode::EventDriven()).Build();
+  if (!proactor) {
+    ::unlink(path.c_str());
+    stats.failure = "DirectFixedIo EventDriven proactor build failed";
+    return false;
+  }
+  auto pool = uring::resources::FixedBufferPool::Create(proactor->Backend(), 4U, 4096U, 4096U);
+  if (!pool) {
+    static_cast<void>(proactor->Shutdown());
+    ::unlink(path.c_str());
+    stats.failure = "DirectFixedIo FixedBufferPool::Create failed";
+    return false;
+  }
+  std::uint64_t done = 0;
+  bool unsupported = false;
+  const bool ok = RunDirectFixedIoLoop(*proactor, *direct, *pool, 64U, false, false, done, unsupported, stats.failure);
+  const bool shut = proactor->Shutdown().has_value();
+  ::unlink(path.c_str());
+  if (!ok || !shut || done != 64U) {
+    if (stats.failure.empty()) stats.failure = "DirectFixedIo loop or shutdown failed";
+    return false;
+  }
+  stats.direct_fixed_ops += done;
+  stats.total_ops += done;
+  return true;
+}
+
 [[nodiscard]] bool RunIoPollMode(std::uint32_t entries, std::uint64_t ops_budget, bool with_sqpoll, const std::string& work_dir,
                                  MatrixStats& stats) {
   const std::string path = work_dir + "/qual_iopoll_" + std::to_string(::getpid()) + "_" + std::to_string(entries) + "_" +
                            (with_sqpoll ? "sq" : "ev") + ".dat";
   const int raw_fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0600);
   if (raw_fd < 0) {
+    const int err = errno;
     ::unlink(path.c_str());
-    return true;  // O_DIRECT unsupported on this filesystem (e.g. tmpfs): record gracefully.
+    if (err == EOPNOTSUPP || err == ENOTSUP) {
+      stats.iopoll_skip_reason = "direct_open_eopnotsupp";
+      return true;
+    }
+    stats.failure = "IoPoll O_DIRECT open failed";
+    return false;
   }
   auto owned_fd = uring::sys::UniqueFd::Adopt(raw_fd);
   if (!owned_fd || ::ftruncate(owned_fd->get(), 8192) != 0) {
     ::unlink(path.c_str());
-    return true;
+    stats.failure = "IoPoll ftruncate failed";
+    return false;
   }
   auto direct = uring::io::DirectFile::FromOwnedFd(std::move(*owned_fd));
   if (!direct) {
     ::unlink(path.c_str());
-    return true;
+    stats.failure = "IoPoll DirectFile::FromOwnedFd failed";
+    return false;
   }
   const auto polled = direct->SupportsPolledIo();
-  if (!polled || !*polled) {
+  if (!polled) {
     ::unlink(path.c_str());
-    return true;  // Backing block device does not expose io_poll=1: record gracefully.
+    stats.failure = "IoPoll SupportsPolledIo query error";
+    return false;
+  }
+  if (!*polled) {
+    ::unlink(path.c_str());
+    stats.iopoll_skip_reason = "backing_device_io_poll_disabled";
+    return true;
   }
 
   const auto mode = with_sqpoll ? uring::ProactorMode::SqPollIoPoll({.thread_idle_ms = 50U}) : uring::ProactorMode::IoPoll();
   auto proactor = uring::Proactor::Builder().Entries(entries).Mode(mode).Build();
   if (!proactor) {
     ::unlink(path.c_str());
-    const auto err = proactor.error();
-    if (err == uring::UringErrorCode::kNotSupported || err == uring::UringErrorCode::kInvalid ||
-        err == uring::UringErrorCode::kPermissionDenied || err == uring::UringErrorCode::kAccessDenied) {
+    if (proactor.error() == uring::UringErrorCode::kNotSupported) {
+      stats.iopoll_skip_reason = "iopoll_setup_not_supported";
       return true;
     }
-    stats.failure = "IoPoll proactor unexpected build error";
+    stats.failure = "IoPoll proactor build failed";
     return false;
   }
 
@@ -216,82 +378,24 @@ struct Options {
   if (!pool) {
     static_cast<void>(proactor->Shutdown());
     ::unlink(path.c_str());
-    return true;
-  }
-  auto buf = pool->Checkout();
-  if (!buf) {
-    static_cast<void>(proactor->Shutdown());
-    ::unlink(path.c_str());
-    stats.failure = "IoPoll buffer checkout failed";
+    stats.failure = "IoPoll FixedBufferPool::Create failed";
     return false;
   }
-  std::memset(buf->Data(), 0x5a, buf->Capacity());
-
-  std::uint64_t done = 0;
-  bool unsupported_cqe = false;
-  std::int32_t bad_res = 0;
-  auto disp = uring::MakeFnDispatcher([&](const uring::Delivery& d) noexcept {
-    if (d.completion.result == -EOPNOTSUPP || d.completion.result == -EINVAL) {
-      unsupported_cqe = true;
-    } else if (d.completion.result != 4096) {
-      bad_res = d.completion.result;
-    }
-    ++done;
-  });
 
   const std::uint64_t iters = std::min<std::uint64_t>(ops_budget, 256U);
-  for (std::uint64_t i = 0; i < iters && !unsupported_cqe && bad_res == 0; ++i) {
-    uring::Result<uring::UserDataToken> tok = std::unexpected(uring::UringErrorCode::kInvalid);
-    if (i % 2U == 0U) {
-      auto op = direct->PrepareWriteFixed(*pool, *buf, 4096U, 0U);
-      if (!op) {
-        stats.failure = "IoPoll PrepareWriteFixed failed";
-        break;
-      }
-      tok = proactor->Arm(std::uint8_t{1}, *op);
-    } else {
-      auto op = direct->PrepareReadFixed(*pool, *buf, 4096U, 0U);
-      if (!op) {
-        stats.failure = "IoPoll PrepareReadFixed failed";
-        break;
-      }
-      tok = proactor->Arm(std::uint8_t{1}, *op);
-    }
-    if (!tok) {
-      static_cast<void>(pool->CancelInFlight(*buf));
-      stats.failure = "IoPoll Arm failed";
-      break;
-    }
-    const std::uint64_t target = done + 1U;
-    const auto deadline = MonotonicNs() + 5'000'000'000ULL;
-    while (done < target) {
-      auto ticked = proactor->Tick(disp);
-      if (!ticked && ticked.error() != uring::UringErrorCode::kInterrupted && ticked.error() != uring::UringErrorCode::kAgain) {
-        if (ticked.error() == uring::UringErrorCode::kNotSupported) {
-          unsupported_cqe = true;
-          break;
-        }
-        stats.failure = "IoPoll Tick failed";
-        break;
-      }
-      if (MonotonicNs() > deadline) {
-        stats.failure = "IoPoll timed out";
-        break;
-      }
-    }
-    if (done == target) static_cast<void>(pool->CompleteInFlight(*buf));
-    if (!stats.failure.empty()) break;
-  }
-
-  static_cast<void>(pool->ReleaseCheckout(*buf));
-  static_cast<void>(proactor->Shutdown());
+  std::uint64_t done = 0;
+  bool unsupported_cqe = false;
+  const bool ok = RunDirectFixedIoLoop(*proactor, *direct, *pool, iters, true, true, done, unsupported_cqe, stats.failure);
+  const bool shut = proactor->Shutdown().has_value();
   ::unlink(path.c_str());
 
-  if (!stats.failure.empty()) return false;
-  if (unsupported_cqe) return true;
-  if (bad_res != 0) {
-    stats.failure = "IoPoll unexpected CQE result";
+  if (!ok || !shut) {
+    if (stats.failure.empty()) stats.failure = "IoPoll shutdown failed";
     return false;
+  }
+  if (unsupported_cqe) {
+    stats.iopoll_skip_reason = "iopoll_cqe_eopnotsupp";
+    return true;
   }
   if (with_sqpoll) {
     stats.sqpoll_iopoll_supported = true;
@@ -482,6 +586,7 @@ int main(int argc, char** argv) {
     auto rec = CaseRecord("neg_drop_enobufs_rearm", Engine::kUring, status, elapsed)
                    .Metric("enobufs_seen", res.enobufs_seen)
                    .Metric("stall_detected", res.stall_detected)
+                   .Metric("recovered_after_rearm", res.recovered_after_rearm)
                    .Metric("stall_ms", opts.stall_ms)
                    .Metric("msgs_received", res.msgs_received);
     if (!res.ok) rec.Metric("reason", res.reason.empty() ? "negative control not caught" : res.reason);
@@ -502,6 +607,7 @@ int main(int argc, char** argv) {
          RunIoPollMode(entries, per_entry, false, opts.work_dir, stats) &&
          RunIoPollMode(entries, per_entry, true, opts.work_dir, stats) && RunCancelDriveWaitCheck(entries, stats);
   }
+  if (ok) ok = RunDirectFixedIoCheck(opts.work_dir, stats);
   if (ok) ok = uring::qual::stress::RunCloseSocketDrainCheck(stats);
   if (ok) {
     const auto enobufs = uring::qual::stress::RunTwoSlotEnobufs(false, opts.stall_ms);
@@ -516,8 +622,8 @@ int main(int argc, char** argv) {
   if (ok) ok = uring::qual::stress::RunFixedFileTableCheck(stats);
 
   const auto after = CaptureProcSnapshot();
-  if (ok &&
-      (!after || after->fds != before->fds || after->ring_fds != before->ring_fds || after->ring_maps != before->ring_maps)) {
+  if (ok && (!after || after->fds != before->fds || after->ring_fds != before->ring_fds ||
+             after->ring_maps != before->ring_maps || after->maps != before->maps)) {
     ok = false;
     stats.failure = "resource leak detected in stress_mode_matrix";
   }
@@ -526,6 +632,7 @@ int main(int argc, char** argv) {
   auto rec = CaseRecord(opts.case_id, Engine::kUring, ok ? CaseStatus::kPass : CaseStatus::kFail, elapsed)
                  .Metric("total_ops", stats.total_ops)
                  .Metric("event_driven_ops", stats.event_driven_ops)
+                 .Metric("direct_fixed_ops", stats.direct_fixed_ops)
                  .Metric("sqpoll_ops", stats.sqpoll_ops)
                  .Metric("iopoll_ops", stats.iopoll_ops)
                  .Metric("sqpoll_iopoll_ops", stats.sqpoll_iopoll_ops)
@@ -538,6 +645,7 @@ int main(int argc, char** argv) {
                  .Metric("enobufs_recoveries", stats.enobufs_recoveries)
                  .Metric("pbuf_wrap_cycles", stats.pbuf_wrap_cycles)
                  .Metric("fixed_file_checks", stats.fixed_file_checks);
+  if (!stats.iopoll_skip_reason.empty()) rec.Metric("iopoll_skip_reason", stats.iopoll_skip_reason);
   if (!ok) rec.Metric("reason", stats.failure.empty() ? "stress_mode_matrix failed" : stats.failure);
   const auto wrote = rec.WriteTo(STDOUT_FILENO);
   return (wrote && ok) ? 0 : 1;
