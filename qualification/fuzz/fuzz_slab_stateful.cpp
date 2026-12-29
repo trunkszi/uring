@@ -304,7 +304,7 @@ void FuzzScriptedProactor(const std::uint8_t* data, std::size_t size) noexcept {
                       .Entries(entries)
                       .CqEntries(entries * 2U)
                       .BuildScripted<uring::BasicProactor<uring::ScriptedRing, 6, 5>>();
-  if (!proactor) return;
+  if (!proactor) Fail("valid ScriptedProactor BuildScripted failed");
   std::size_t delivered = 0;
   auto disp = uring::MakeFnDispatcher([&](const uring::Delivery&) noexcept { ++delivered; });
   std::array<uring::UserDataToken, 16> tokens{};
