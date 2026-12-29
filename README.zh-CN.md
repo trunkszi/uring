@@ -61,10 +61,18 @@ int main() {
 ```
 
 `Build()` 返回 `Result<Proactor>`（`std::expected<Proactor, UringErrorCode>`）；操作及循环方法使用
-`Result<T>` 与 `UringErrorCode`。测试可用 `BuildScripted()` 构造有界确定性后端
-（显式选择 `Entries(8)` 等受支持容量，最大 64）。
+`Result<T>` 与 `UringErrorCode`。
 `SingleDispatcher`、`StaticDispatcher`、`DynamicDispatcher` 分别提供单子系统、
 编译期多子系统及运行时插件路由。
+
+测试可用 `BuildScripted()` 构造有界确定性后端。默认 SQ 为 32 项、CQ 为 64 项，
+容量须为 2 的幂且不超过 64。CQ 默认是 SQ 的两倍，因此使用 `Entries(64)` 时还需设置
+`CqEntries(64)`。其 `ScriptedRing` 的 `Fd()` 返回 `-1`，`IsKernelBacked()` 返回
+`false`。
+
+接管已有的 `KernelRing` 时，调用 `Proactor::CreateFromBackend(std::move(ring))`。
+它返回 `Result<Proactor>`，沿用该 ring 的模式与几何；ring 没有可用描述符时返回
+`kBadRing`。
 
 ## 四种执行模式
 
@@ -90,7 +98,7 @@ IOPOLL 只准入 NOP、普通/向量/固定缓冲区读写及设备命令；网�
 
 | 方法 | 行为 |
 | --- | --- |
-| `Submit()` | 重放延迟操作并发布/提交，返回新发布 SQE 数。 |
+| `Submit()` | 将待处理的取消请求入队，重放延迟操作并提交；返回内核接收的 SQE 数，SQPOLL 下返回已发布的 SQE 数。 |
 | `PollCompletions(dispatcher)` | 收割一批完成；有 task-work/overflow 标志时执行零提交 GETEVENTS。 |
 | `WaitCompletions(minimum, timeout, dispatcher)` | EventDriven 提交/等待/收割；minimum 必须适配批次与 CQ 容量。 |
 | `Tick(dispatcher)` | 非阻塞提交/轮询/收割；完全空闲时无系统调用和 SQ-tail 原子写。 |
@@ -98,7 +106,8 @@ IOPOLL 只准入 NOP、普通/向量/固定缓冲区读写及设备命令；网�
 
 忙轮询模式对阻塞等待返回 `kBusy`；`(0, std::nullopt)` 等价于 `Tick`。
 关闭过程每收割完成事件就重置停滞期限；EventDriven/SqPoll 默认 320 ms，
-存储轮询默认 5 秒。EventDriven 排空的空闲等待片段不超过 10 ms。
+存储轮询默认 5 秒。`ShutdownWith` 还可按次指定停滞期限和步数上限，任一耗尽都返回
+`kTimedOut`。EventDriven 排空的空闲等待片段不超过 10 ms。
 超时不表示内核已放弃所有权：继续保持借用存储有效、尝试排空，必要时隔离/保留池存储，
 不可复用仍被内核访问的缓冲区。
 
@@ -113,7 +122,8 @@ static_assert(DecodePayload<Header>(encoded)->len == 0xffffffffU);
 ```
 
 无符号整数字段按声明顺序从高位到低位打包，总宽度为 1–56 位。
-有符号字段、有符号或 64 位底层类型的枚举、指针和超宽结构在编译期拒绝；`bool` 与无符号 `enum class`（底层类型 <=32 位）支持直接编码并在解码时做合法性校验。
+有符号字段、有符号或 64 位底层类型的枚举、指针和超宽结构在编译期拒绝；
+`bool` 与无符号 `enum class`（底层类型 <=32 位）支持直接编码，并在解码时校验合法性。
 解码拒绝目标结构位宽之外的非零位。`SubsystemsEnum` 证明 `uint8_t` 路由值唯一，
 且不使用保留 ID 0、255；简单回调可用 `MakeFnDispatcher`。
 负载编解码器用于应用元数据：框架 token 仍编码槽位、链成员、子系统及代数，
@@ -122,15 +132,18 @@ static_assert(DecodePayload<Header>(encoded)->len == 0xffffffffU);
 ## I/O 资源所有权
 
 - `FixedFileTable` 分配 direct descriptor 槽位。多子系统分区应统一经过
-  ring 全局 `ResourceRegistry` 权威分配。
+  ring 全局 `ResourceRegistry` 权威分配。注册后内核自动分配槽位默认停用；
+  需要时调用 `ConfigureKernelAllocRange` 为内核划出非空区间。
 - `ProvidedBufferRing` 用移动专有 `BufferLease` 暴露内核选择的接收缓冲区。
   借用字节发送时，必须保留租约直到发送完成。增量缓冲区仅在内核末片已到达、
-  所有片段租约已释放后回收。
+  所有片段租约已释放后回收。销毁 ring 前必须释放全部租约：析构会自动向内核注销，
+  若仍有存活租约则 panic。`AcquireBundleLease` 不支持增量 ring，返回 `kInvalid`。
 - `FixedBufferPool::Create(ring, count, length)` 持有对齐注册内存。
   `Checkout()` 返回代数句柄；`DirectFile::PrepareReadFixed` / `PrepareWriteFixed`
   校验对齐并标记在途。原操作终态完成后调用 `CompleteInFlight`。
   该池独占整个 ring 的固定缓冲区注册表，不能与其他表所有者共用同一次注册。
-  操作准入失败时也应撤销已建立的缓冲区在途记录。
+  `Arm` 失败时调用 `CancelInFlight`，使缓冲区恢复为已借出状态。
+  销毁仍有在途 I/O 的池不会阻塞在注销上，而是保留内存映射与 ring 引用。
 - `DirectFile::Open(path, DirectAccess::kReadWrite)` 要求 O_DIRECT；
   选择 IOPOLL 前用 `SupportsPolledIo()` 检查设备支持。
 - `CompletionSocketIo` 持有代数 socket、选择接收环及保留发送存储。
@@ -142,8 +155,12 @@ static_assert(DecodePayload<Header>(encoded)->len == 0xffffffffU);
   | --- | --- |
   | `Send` | `kSent`、`kFailed` 或 `kCancelled`。固定发送槽在该事件释放。`Send` 不交付 `kSendReleased`。 |
   | `SendZeroCopy` | 主 CQE 交付 `kSent`；主 CQE 与 `IORING_CQE_F_NOTIF` 都到达后交付 `kSendReleased` 并释放固定发送缓冲区。失败或取消且不带 `IORING_CQE_F_MORE` 的主 CQE 以 `kFailed` 或 `kCancelled` 终止。 |
-  | `CloseSocket` | 关联操作排空后交付 `kClosed`。 |
+  | `CloseSocket` | 描述符关闭后交付 `kClosed`；关闭操作本身报错时交付 `kFailed`。 |
   | Connect | `CompletionSocketIo` 没有 connect 操作，也不交付 `kConnected`。 |
+
+  socket 空闲时，`CloseSocket` 直接登记关闭操作并返回其 token。仍有在途操作时，
+  它先取消这些操作并返回 `kNullToken`，待最后一个操作结束后再登记关闭；
+  在此之前 Proactor 必须保持存活。若某次取消失败，则返回该错误，socket 继续排空。
 
 ## 内核覆盖
 
@@ -158,15 +175,22 @@ UAPI 镜像覆盖 65 个操作和 38 个注册 opcode 值。Linux 6.16 为基线
 混合 ring 及较新操作要求扩展内核能力。描述符存在不代表设备或内核支持该功能。
 `futex2::sync` 支持 U32、可写 NUMA word、默认共享 scope、MONOTONIC/REALTIME
 绝对期限、NUMA/MPOL 标志和显式值变化/超时结果。调用 Wait 前需先解包
-`MakeRef(word)` 的校验结果。
+`MakeRef(word)` 的校验结果。`IsolatedFutexWord32` 与 `IsolatedFutexNumaWord32`
+让 futex 字独占一个 128 字节对齐的块，避免伪共享。
+
+重复触发的定时器和设备命令使用 `ops::PrepareTimeoutMultishot`、
+`ops::PrepareUringCmdMultishot` 与 `ops::PrepareUringCmd128Multishot`，
+其中命令类操作从 provided buffer 组中选择缓冲区。在单次操作上设置 multishot 标志，
+`Arm` 与 `ArmChain` 会返回 `kInvalid`。
 
 ## 构建、测试与示例
 
 需要 CMake 4.0 或更新版本和启用反射的 Clang/GCC。
 预设配置编译器工具链、vcpkg manifest 依赖、overlay ports，并为每套构建隔离已安装包目录。
 `uarch` 通过 `find_package(uarch CONFIG REQUIRED)` 消费，无需相邻源码仓库。
-预设覆盖 clang/gcc × glibc/musl × release/debug/asan-ubsan，采用
-`-fno-exceptions -fno-rtti` 并将警告视为错误。
+release 与 debug 预设覆盖 clang/gcc × glibc/musl；
+`asan-ubsan` 预设仅覆盖 glibc 上的 clang/gcc。
+构建采用 `-fno-exceptions -fno-rtti` 并将警告视为错误。
 
 ```sh
 cmake --preset clang-glibc-release
@@ -193,9 +217,14 @@ ctest --preset clang-glibc-release --output-on-failure --no-tests=error -j 8
 uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
 ```
 
-日常 CI 编译 Clang glibc 和 GCC musl Debug 预设，并在 Clang 上运行核心测试。
-仅文档或 CLI 的拉取请求使用轻量检查。每周定时任务及启用 `full_suite` 的手动任务
-覆盖完整 Debug 矩阵、ASan/UBSan、原生探针验证、clang-tidy 和安装包消费方检查。
+日常 CI 编译 Clang glibc 和 GCC musl Debug 预设，在 Clang 上运行核心测试，并在两套
+工具链上执行 Tier 1 验证：`./do verify all --preset <toolchain>-debug --all`。
+仅文档或 CLI 的拉取请求使用轻量检查，但改动审计脚本时仍会运行原生任务。
+每周定时任务及启用 `full_suite` 的手动任务把构建、测试和 Tier 1 扩展到完整 Debug
+矩阵，并增加 ASan/UBSan、clang-tidy 和安装包消费方检查。
+
+任务默认使用 GitHub 托管 runner。若要改用自托管 runner，请将仓库变量 `CI_RUNNER`
+设为 JSON 标签列表，例如 `["self-hosted","Linux","X64","uring"]`。
 
 | 可执行示例（`build/<preset>/`） | 内容 |
 | --- | --- |
@@ -207,5 +236,21 @@ uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
 四个示例均注册为有超时限制的 CTest。模式示例明确输出权限/内核能力导致的
 轮询模式不可用；设备无轮询支持时，存储传输使用 EventDriven。
 文件系统不支持 O_DIRECT 时，明确输出原因并跳过该传输步骤。
-Tier 1 检查 ABI、指令形状以及三个 CPU 模型下逐符号 LLVM MCA 预算。
-硬件 PMU 与 gem5 Tier 2 依赖外部 runner，缺失时失败；静态检查不构成硬件验证。
+
+### 微架构验证
+
+Tier 1 静态审计探针目标文件：LLVM IR 签名与算术（仅 Clang 构建）、纯寄存器 ABI、
+机器码形状（含整数除法）、冷热段归属，以及三个 CPU 模型下逐符号的 LLVM MCA 预算。
+
+Tier 2 运行原生工具 `uring_verify`，它重放热路径，并将校验和与独立计算的期望值比对：
+
+```sh
+./do verify gem5 -t uring_verify --preset clang-glibc-debug
+./do verify pmu -t uring_verify --preset clang-glibc-debug
+```
+
+- `gem5` 使用 `UARCH_GEM5_BIN` 或 `PATH` 中的 `gem5.opt`，在三个迭代次数下检查周期
+  线性度、内存序违例和分支误预测。它采用参数化核心模型，不代表厂商实际芯片。
+- `pmu` 绑定单个核心，通过 `perf_event_open` 读取硬件计数器。
+
+模拟器或计数器不可用时，两个门禁都会失败。静态检查不能替代 Tier 2 结果。
