@@ -26,7 +26,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CMAKE_BUILD_PARALLEL_LEVEL: "8"
   PYTHONDONTWRITEBYTECODE: "1"
-  TRUNKSZI_VCPKG_OVERLAY_REF: "e71161bbb89bfe466f38f5deaa9a741bd93e114c"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "1714ee4dae519d9680ddc8657a362e79312e0d31"
 
 # Set the CI_RUNNER repository variable to a JSON label list such as ["self-hosted","Linux","X64","uring"]
 # to move every job to self-hosted runners; without it the jobs use the hosted image.
